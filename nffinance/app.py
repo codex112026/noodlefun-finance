@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 
 from . import payroll as P
 from . import report, updater
+from .bank_ui import BankImportDialog
 from .mail_ui import MailDialog
 from .payroll_ui import PayrollTab
 from .db import CHANNELS, Database
@@ -557,6 +558,7 @@ class MainWindow(QMainWindow):
         m.addAction(a)
         m.addAction(QAction(t("open_data_dir"), self, triggered=lambda: QDesktopServices.openUrl(
             QUrl.fromLocalFile(str(self.db.path.parent)))))
+        m.addAction(QAction(t("bank_menu"), self, triggered=self.open_bank))
         m.addAction(QAction(t("mail_menu"), self, triggered=lambda: self.open_mail()))
         m.addAction(QAction(t("change_data_dir"), self, triggered=self.change_data_dir))
         m.addSeparator()
@@ -601,6 +603,18 @@ class MainWindow(QMainWindow):
         self.tr = Translator(new_db.get_setting("lang", "zh"))  # 语言等设置随数据文件夹一起恢复
         self.build()
         self.statusBar().showMessage(self.tr("data_dir_switched") + d, 6000)
+
+    def open_bank(self):
+        dlg = BankImportDialog(self.db, self.tr, self)
+        dlg.imported.connect(self.refresh_after_import)
+        dlg.exec()
+
+    def refresh_after_import(self):
+        self.rev._month = None
+        self.rev.on_date()
+        self.exp.refresh_categories()
+        self.exp.reload()
+        self.sumt.reload()
 
     def open_mail(self, ym=None):
         MailDialog(self.db, self.tr, self, ym).exec()

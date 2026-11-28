@@ -77,6 +77,16 @@ class Database:
                 cash INTEGER NOT NULL DEFAULT 0,         -- 现金金额（分）
                 PRIMARY KEY(worker_id, ym)
             );
+            CREATE TABLE IF NOT EXISTS bank_imports(
+                hash TEXT PRIMARY KEY,                   -- 交易指纹，防止重复导入
+                batch TEXT NOT NULL,
+                kind TEXT NOT NULL,                      -- expense | revenue
+                ref TEXT NOT NULL,                       -- 支出 id 或 营业额渠道
+                date TEXT NOT NULL,
+                amount INTEGER NOT NULL,
+                descr TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS bank_rules(key TEXT PRIMARY KEY, target TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS overtime(
                 worker_id INTEGER NOT NULL,
                 ym TEXT NOT NULL,                        -- 'YYYY-MM'
@@ -106,6 +116,17 @@ class Database:
 
     def get_revenue(self, d: str):
         return self.conn.execute("SELECT * FROM revenue WHERE date=?", [d]).fetchone()
+
+    def add_revenue_amount(self, d: str, channel: str, cents: int):
+        """把金额累加到某天某渠道（cents 可为负，用于撤销）；全部归零且无备注时删除当天记录。"""
+        r = self.get_revenue(d)
+        vals = {c: (r[c] if r else 0) for c in CHANNELS}
+        vals[channel] = max(0, vals[channel] + int(cents))
+        note = r["note"] if r else ""
+        if not any(vals.values()) and not note:
+            self.delete_revenue(d)
+        else:
+            self.save_revenue(d, vals, note)
 
     def delete_revenue(self, d: str):
         self.conn.execute("DELETE FROM revenue WHERE date=?", [d])
@@ -138,10 +159,11 @@ class Database:
         self.conn.commit()
 
     def add_expense(self, d: str, category: str, cents: int, note: str = ""):
-        self.conn.execute(
+        cur = self.conn.execute(
             "INSERT INTO expenses(date,category,amount,note) VALUES(?,?,?,?)", [d, category, int(cents), note]
         )
         self.conn.commit()
+        return cur.lastrowid
 
     def update_expense(self, exp_id: int, d: str, category: str, cents: int, note: str = ""):
         self.conn.execute(
@@ -258,6 +280,41 @@ class Database:
             "SELECT ym FROM payroll_months WHERE worker_id=? UNION SELECT ym FROM overtime WHERE worker_id=?",
             [wid, wid, wid]).fetchall()
         return sorted(r["ym"] for r in rows)
+
+    # ---- 银行流水导入 ----
+    def imported_hashes(self) -> set:
+        return {r["hash"] for r in self.conn.execute("SELECT hash FROM bank_imports")}
+
+    def record_import(self, h, batch, kind, ref, d, amount, descr):
+        self.conn.execute("INSERT OR IGNORE INTO bank_imports(hash,batch,kind,ref,date,amount,descr) VALUES(?,?,?,?,?,?,?)",
+                          [h, batch, kind, str(ref), d, int(amount), descr[:300]])
+
+    def get_rule(self, key: str):
+        r = self.conn.execute("SELECT target FROM bank_rules WHERE key=?", [key]).fetchone()
+        return r["target"] if r else None
+
+    def set_rule(self, key: str, target: str):
+        if key:
+            self.conn.execute("INSERT INTO bank_rules(key,target) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET target=excluded.target",
+                              [key, target])
+
+    def last_batch(self):
+        r = self.conn.execute("SELECT batch, COUNT(*) n FROM bank_imports GROUP BY batch ORDER BY batch DESC LIMIT 1").fetchone()
+        return (r["batch"], r["n"]) if r else (None, 0)
+
+    def undo_batch(self, batch: str):
+        """撤销一批导入：删除导入的支出，从营业额渠道里减回金额。返回 (支出条数, 收入条数)。"""
+        n_exp = n_rev = 0
+        for r in self.conn.execute("SELECT * FROM bank_imports WHERE batch=?", [batch]).fetchall():
+            if r["kind"] == "expense":
+                self.conn.execute("DELETE FROM expenses WHERE id=?", [int(r["ref"])])
+                n_exp += 1
+            else:
+                self.add_revenue_amount(r["date"], r["ref"], -r["amount"])
+                n_rev += 1
+        self.conn.execute("DELETE FROM bank_imports WHERE batch=?", [batch])
+        self.conn.commit()
+        return n_exp, n_rev
 
     # ---- 设置 / 备份 ----
     def get_setting(self, key, default=None):
