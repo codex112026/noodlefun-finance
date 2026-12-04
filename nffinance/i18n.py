@@ -169,6 +169,7 @@ _T = {
         "de": "Abrechnung nach Gesamtstunden – Tageszeiten werden nicht gezählt",
     },
     "ot_mult": {"zh": "加班倍率", "de": "Überstunden-Faktor"},
+    "rate_from": {"zh": "新费率生效月份（改时薪/封顶/倍率时）", "de": "Neuer Satz gilt ab Monat (bei Änderung von Stundenlohn/Deckel/Faktor)"},
     "status": {"zh": "状态", "de": "Status"},
     "status_active": {"zh": "在职", "de": "Aktiv"},
     "status_left": {"zh": "离职", "de": "Ausgeschieden"},

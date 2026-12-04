@@ -145,6 +145,7 @@ class WorkerDialog(QDialog):
         self.hourly = MoneyEdit()
         self.cap = MoneyEdit()
         self.ot_mult = DecimalEdit()
+        self.rate_from = MonthPicker()  # 改时薪/封顶/倍率时，新费率从哪个月起生效
         self.status = QComboBox()
         self.status.addItem(t("status_active"), 1)
         self.status.addItem(t("status_left"), 0)
@@ -160,6 +161,7 @@ class WorkerDialog(QDialog):
         form.addRow(t("hourly_rate"), self.hourly)
         form.addRow(t("monthly_cap"), self.cap)
         form.addRow(t("ot_mult"), self.ot_mult)
+        form.addRow(t("rate_from"), self.rate_from)
         form.addRow(t("status"), self.status)
         b_new, b_save, b_del, b_close = (QPushButton(t(k)) for k in ("new", "save_worker", "delete", "close"))
         row = QHBoxLayout()
@@ -217,6 +219,7 @@ class WorkerDialog(QDialog):
         self.hourly.clear()
         self.cap.clear()
         self.ot_mult.set_value("1.5")
+        self.rate_from.setDate(QDate.currentDate())
         self.status.setCurrentIndex(0)
         self.formula.clear()
         self.on_method()
@@ -238,6 +241,7 @@ class WorkerDialog(QDialog):
         self.hourly.set_cents(w["hourly"])
         self.cap.set_cents(w["cap"])
         self.ot_mult.set_value(w["ot_mult"])
+        self.rate_from.setDate(QDate.currentDate())
         self.status.setCurrentIndex(0 if w["active"] else 1)
         self.formula.clear()
         self.on_method()
@@ -258,7 +262,8 @@ class WorkerDialog(QDialog):
             "daily_hours": float(self.daily.value()), "weekly_hours": float(self.weekly.value()),
             "ot_mult": float(self.ot_mult.value() or 1), "active": self.status.currentData(),
         }
-        wid = self.db.save_worker(data, self.current_id)
+        ry, rm = self.rate_from.ym()
+        wid = self.db.save_worker(data, self.current_id, rate_from=f"{ry}-{rm:02d}")
         if wid is None:
             QMessageBox.warning(self, self.tr("manage_workers"), self.tr("worker_exists"))
             return

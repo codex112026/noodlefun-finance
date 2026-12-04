@@ -108,6 +108,10 @@ class Database:
             self.conn.execute("ALTER TABLE payroll_months ADD COLUMN manual_amount INTEGER NOT NULL DEFAULT 0")
         if "mgmt_fee" not in pcols:
             self.conn.execute("ALTER TABLE payroll_months ADD COLUMN mgmt_fee INTEGER NOT NULL DEFAULT 0")
+        # 每月费率快照：为空表示沿用工人当前的时薪/封顶/倍率；有值表示该月固定按当时的费率计算
+        for col, typ in (("hourly", "INTEGER"), ("cap", "INTEGER"), ("ot_mult", "REAL")):
+            if col not in pcols:
+                self.conn.execute(f"ALTER TABLE payroll_months ADD COLUMN {col} {typ}")
         self.conn.commit()
 
     # ---- 金额一律以「分」存储（整数），避免浮点误差 ----
@@ -199,8 +203,11 @@ class Database:
     def get_worker(self, wid: int):
         return self.conn.execute("SELECT * FROM workers WHERE id=?", [wid]).fetchone()
 
-    def save_worker(self, w: dict, wid=None):
-        """新增（wid=None）或更新；姓名重复返回 None，否则返回 id。"""
+    def save_worker(self, w: dict, wid=None, rate_from=None):
+        """新增（wid=None）或更新；姓名重复返回 None，否则返回 id。
+
+        更新时若时薪/封顶/倍率有变化，新费率从 rate_from（'YYYY-MM'，默认当月）起生效；
+        之前已有数据的月份保持按旧费率计算。"""
         vals = [w["name"].strip(), int(w["hourly"]), int(w["cap"]), int(w["salary"]), w["method"],
                 int(w["rest_days"]), float(w["daily_hours"]), float(w["weekly_hours"]),
                 float(w.get("ot_mult", 1.5)), int(w.get("active", 1))]
@@ -213,13 +220,40 @@ class Database:
                     "ot_mult,active) VALUES(?,?,?,?,?,?,?,?,?,?)", vals)
                 wid = cur.lastrowid
             else:
+                old = self.get_worker(wid)
                 self.conn.execute(
                     "UPDATE workers SET name=?,hourly=?,cap=?,salary=?,method=?,rest_days=?,daily_hours=?,"
                     "weekly_hours=?,ot_mult=?,active=? WHERE id=?", vals + [wid])
+                if old and (int(old["hourly"]), int(old["cap"]), float(old["ot_mult"])) != (vals[1], vals[2], vals[8]):
+                    self.rates_effective_from(
+                        wid, {"hourly": old["hourly"], "cap": old["cap"], "ot_mult": old["ot_mult"]},
+                        rate_from or _date.today().strftime("%Y-%m"))
             self.conn.commit()
             return wid
         except sqlite3.IntegrityError:
             return None
+
+    def rates_effective_from(self, wid: int, old: dict, from_ym: str):
+        """费率变更后整理各月快照：from_ym 之前已有数据的月份固定为旧费率（已有快照的不动），
+        from_ym 及之后的月份清除快照，改用工人当前费率。不提交，由调用方提交。"""
+        for ym in self.months_with_data(wid):
+            if ym < from_ym:
+                self.conn.execute("INSERT OR IGNORE INTO payroll_months(worker_id,ym) VALUES(?,?)", [wid, ym])
+                self.conn.execute(
+                    "UPDATE payroll_months SET hourly=?, cap=?, ot_mult=? WHERE worker_id=? AND ym=? AND hourly IS NULL",
+                    [int(old["hourly"]), int(old["cap"]), float(old["ot_mult"]), wid, ym])
+            else:
+                self.conn.execute(
+                    "UPDATE payroll_months SET hourly=NULL, cap=NULL, ot_mult=NULL WHERE worker_id=? AND ym=?",
+                    [wid, ym])
+
+    def month_rates(self, wid: int, y: int, m: int):
+        """该月固定的费率 {'hourly','cap','ot_mult'}；没有快照（沿用当前费率）返回 None。"""
+        r = self.conn.execute("SELECT hourly, cap, ot_mult FROM payroll_months WHERE worker_id=? AND ym=?",
+                              [wid, f"{y}-{m:02d}"]).fetchone()
+        if r and r["hourly"] is not None:
+            return {"hourly": r["hourly"], "cap": r["cap"], "ot_mult": r["ot_mult"]}
+        return None
 
     def delete_worker(self, wid: int):
         self.conn.execute("DELETE FROM work_entries WHERE worker_id=?", [wid])

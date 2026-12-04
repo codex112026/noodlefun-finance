@@ -93,10 +93,12 @@ def month_result(db, worker, y: int, m: int) -> dict:
     mo = db.get_month(wid, y, m)
     daily = sum(e["minutes"] for e in db.entries(wid, y, m))
     minutes = mo["total_minutes"] if mo["mode"] in ("total", "manual") else daily
-    mult = Decimal(str(worker["ot_mult"]))
-    ot_calc = int((Decimal(mo["ot_minutes"]) * int(worker["hourly"]) * mult / 60).quantize(Decimal(1), ROUND_HALF_UP))
+    # 费率：该月有快照就用快照（改费率前的月份保持原样），否则用工人当前费率
+    eff = db.month_rates(wid, y, m) or {"hourly": worker["hourly"], "cap": worker["cap"], "ot_mult": worker["ot_mult"]}
+    mult = Decimal(str(eff["ot_mult"]))
+    ot_calc = int((Decimal(mo["ot_minutes"]) * int(eff["hourly"]) * mult / 60).quantize(Decimal(1), ROUND_HALF_UP))
     extra = db.get_overtime(wid, y, m)
-    r = calc(worker, minutes, ot_calc + extra)
+    r = calc(eff, minutes, ot_calc + extra)
     if mo["mode"] == "manual":  # 直接输入金额：工时仅记录，工时与金额互不计算，也不封顶
         r.update(gross=mo["manual_amount"], regular=mo["manual_amount"], capped=False)
     mgmt = mo["mgmt_fee"]
