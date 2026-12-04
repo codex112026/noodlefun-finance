@@ -19,6 +19,7 @@ from . import report, updater
 from .bank_ui import BankImportDialog
 from .mail_ui import MailDialog
 from .payroll_ui import PayrollTab
+from .year_ui import YearTab
 from .db import CHANNELS, Database
 from .i18n import LANGS, Translator, fmt_eur
 from pathlib import Path
@@ -538,11 +539,13 @@ class MainWindow(QMainWindow):
         self.exp = ExpenseTab(self.db, t)
         self.pay = PayrollTab(self.db, t)
         self.sumt = SummaryTab(self.db, t)
+        self.year = YearTab(self.db, t)
         tabs.addTab(self.rev, t("tab_revenue"))
         tabs.addTab(self.exp, t("tab_expense"))
         tabs.addTab(self.pay, t("tab_payroll"))
         tabs.addTab(self.sumt, t("tab_summary"))
-        tabs.currentChanged.connect(lambda _i: (self.sumt.reload(), self.exp.refresh_categories()))
+        tabs.addTab(self.year, t("tab_year"))
+        tabs.currentChanged.connect(lambda _i: (self.sumt.reload(), self.year.reload(), self.exp.refresh_categories()))
         self.rev.changed.connect(self.sumt.reload)
         self.exp.changed.connect(self.sumt.reload)
         self.setCentralWidget(tabs)

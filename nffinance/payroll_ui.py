@@ -327,8 +327,11 @@ class PayrollTab(QWidget):
         self.mode = NavCombo()
         self.mode.addItem(t("mode_daily"), "daily")
         self.mode.addItem(t("mode_total"), "total")
+        self.mode.addItem(t("mode_manual"), "manual")
         self.total_hours, self.ot_hours = HoursEdit(), HoursEdit()
+        self.manual_amount = MoneyEdit()
         self.overtime = MoneyEdit()
+        self.mgmt = MoneyEdit()
         self.transfer, self.cash = MoneyEdit(), MoneyEdit()
         self.l_note = QLabel()
         self.l_note.setWordWrap(True)
@@ -348,6 +351,7 @@ class PayrollTab(QWidget):
         form = QFormLayout()
         form.addRow(t("settle_mode"), self.mode)
         form.addRow(t("month_total_hours"), self.total_hours)
+        form.addRow(t("manual_amount"), self.manual_amount)
         form.addRow("", self.l_note)
         form.addRow(t("overtime_hours"), self.ot_hours)
         form.addRow(t("total_hours"), self.l_hours)
@@ -356,6 +360,7 @@ class PayrollTab(QWidget):
         form.addRow("", self.l_cap)
         form.addRow(t("ot_calc"), self.l_otcalc)
         form.addRow(t("ot_extra"), self.overtime)
+        form.addRow(t("mgmt_fee"), self.mgmt)
         form.addRow(t("overtime_pay"), self.l_ottotal)
         form.addRow(t("payable"), self.l_payable)
         form.addRow(t("transfer"), self.transfer)
@@ -363,6 +368,7 @@ class PayrollTab(QWidget):
         form.addRow(t("paid"), self.l_paid)
         form.addRow(t("carry"), self.l_carry)
         form.addRow(t("cum_payable"), self.l_cum)
+        self.layout_form = form
         sbox = QGroupBox(t("tab_payroll"))
         sbox.setLayout(form)
         self.btn_pdf_all = QPushButton(t("export_payroll"))
@@ -393,9 +399,11 @@ class PayrollTab(QWidget):
         self.btn_del.clicked.connect(self.remove)
         self.table.itemChanged.connect(self.on_item_changed)
         self.mode.currentIndexChanged.connect(self.save_month)
-        for e in (self.total_hours, self.ot_hours, self.overtime, self.transfer, self.cash):
+        for e in (self.total_hours, self.manual_amount, self.ot_hours, self.overtime, self.mgmt, self.transfer,
+                  self.cash):
             e.editingFinished.connect(self.save_month)
-        link_enter([self.mode, self.total_hours, self.ot_hours, self.overtime, self.transfer, self.cash],
+        link_enter([self.mode, self.total_hours, self.manual_amount, self.ot_hours, self.overtime, self.mgmt,
+                    self.transfer, self.cash],
                    lambda: self.date.setFocus(Qt.TabFocusReason))
         self.btn_pdf_all.clicked.connect(lambda: self.export(False))
         self.btn_pdf_one.clicked.connect(lambda: self.export(True))
@@ -457,27 +465,32 @@ class PayrollTab(QWidget):
         wid = self.wid()
         y, m = self.month.ym()
         has = wid is not None
-        mo = self.db.get_month(wid, y, m) if has else {"mode": "daily", "total_minutes": 0, "ot_minutes": 0,
-                                                       "transfer": 0, "cash": 0}
+        mo = self.db.get_month(wid, y, m) if has else self.db.get_month(-1, y, m)
         self.mode.blockSignals(True)
-        self.mode.setCurrentIndex(0 if mo["mode"] == "daily" else 1)
+        self.mode.setCurrentIndex(max(0, self.mode.findData(mo["mode"])))
         self.mode.blockSignals(False)
         self.total_hours.set_minutes(mo["total_minutes"])
+        self.manual_amount.set_cents(mo["manual_amount"])
         self.ot_hours.set_minutes(mo["ot_minutes"])
+        self.mgmt.set_cents(mo["mgmt_fee"])
         self.transfer.set_cents(mo["transfer"])
         self.cash.set_cents(mo["cash"])
         self.overtime.set_cents(self.db.get_overtime(wid, y, m) if has else 0)
-        for wdg in (self.mode, self.ot_hours, self.overtime, self.transfer, self.cash):
+        for wdg in (self.mode, self.ot_hours, self.overtime, self.mgmt, self.transfer, self.cash):
             wdg.setEnabled(has)
         self.apply_mode()
         self.update_summary()
 
     def apply_mode(self):
-        total = self.mode.currentData() == "total"
+        mode = self.mode.currentData()
         has = self.wid() is not None
-        self.total_hours.setEnabled(has and total)
-        self.entry_box.setEnabled(has and not total)
-        self.l_note.setText(self.tr("total_mode_note") if total else "")
+        self.total_hours.setEnabled(has and mode in ("total", "manual"))
+        self.manual_amount.setEnabled(has and mode == "manual")
+        self.entry_box.setEnabled(has and mode == "daily")
+        self.l_note.setText({"total": self.tr("total_mode_note"), "manual": self.tr("manual_mode_note")}.get(mode, ""))
+        lab = self.layout_form.labelForField(self.total_hours)
+        if lab:
+            lab.setText(self.tr("work_time_note") if mode == "manual" else self.tr("month_total_hours"))
 
     def save_month(self):
         wid = self.wid()
@@ -485,7 +498,8 @@ class PayrollTab(QWidget):
             return
         y, m = self.month.ym()
         self.db.set_month(wid, y, m, mode=self.mode.currentData(), total_minutes=self.total_hours.minutes(),
-                          ot_minutes=self.ot_hours.minutes(), transfer=self.transfer.cents(), cash=self.cash.cents())
+                          manual_amount=self.manual_amount.cents(), ot_minutes=self.ot_hours.minutes(),
+                          mgmt_fee=self.mgmt.cents(), transfer=self.transfer.cents(), cash=self.cash.cents())
         self.db.set_overtime(wid, y, m, self.overtime.cents())
         self.apply_mode()
         self.update_summary()
@@ -502,8 +516,9 @@ class PayrollTab(QWidget):
         w = self.db.get_worker(wid)
         r = P.month_result(self.db, w, y, m)
         carry = P.carry_over(self.db, w, y, m)
+        manual = r["mode"] == "manual"
         self.l_hours.setText(P.fmt_hours(r["minutes"]))
-        self.l_rate.setText(fmt_eur(r["rate"]) + " / h")
+        self.l_rate.setText("—" if manual else fmt_eur(r["rate"]) + " / h")
         self.l_regular.setText(fmt_eur(r["regular"]))
         self.l_cap.setText(self.tr("cap_applied", c=fmt_eur(r["cap"]), g=fmt_eur(r["gross"])) if r["capped"] else "")
         self.l_otcalc.setText(

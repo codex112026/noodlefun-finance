@@ -4,7 +4,8 @@
   rough：时薪 = 月薪 ÷ (30 − 休息日) ÷ 每日工作小时
   at   ：奥地利会计法，每月工作 4,33 周 × 每周小时（40 小时/周 → 173,2 小时/月），时薪 = 月薪 ÷ 月工时
 
-工资 = min(工时 × 时薪, 封顶月薪[0=不封顶]) + 加班费（手动输入，不受封顶限制）
+工资 = min(工时 × 时薪, 封顶月薪[0=不封顶]) + 加班费 + 管理费（加班费、管理费不受封顶限制）
+直接输入金额模式(manual)：应付 = 输入的金额 + 加班费 + 管理费，工时只做记录，不与金额互相计算
 """
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -91,13 +92,18 @@ def month_result(db, worker, y: int, m: int) -> dict:
     wid = worker["id"]
     mo = db.get_month(wid, y, m)
     daily = sum(e["minutes"] for e in db.entries(wid, y, m))
-    minutes = mo["total_minutes"] if mo["mode"] == "total" else daily
+    minutes = mo["total_minutes"] if mo["mode"] in ("total", "manual") else daily
     mult = Decimal(str(worker["ot_mult"]))
     ot_calc = int((Decimal(mo["ot_minutes"]) * int(worker["hourly"]) * mult / 60).quantize(Decimal(1), ROUND_HALF_UP))
     extra = db.get_overtime(wid, y, m)
     r = calc(worker, minutes, ot_calc + extra)
+    if mo["mode"] == "manual":  # 直接输入金额：工时仅记录，工时与金额互不计算，也不封顶
+        r.update(gross=mo["manual_amount"], regular=mo["manual_amount"], capped=False)
+    mgmt = mo["mgmt_fee"]
     r.update(mode=mo["mode"], ot_minutes=mo["ot_minutes"], ot_mult=float(mult), ot_calc=ot_calc, ot_extra=extra,
-             transfer=mo["transfer"], cash=mo["cash"], paid=mo["transfer"] + mo["cash"], daily_minutes=daily)
+             mgmt=mgmt, manual=mo["manual_amount"], transfer=mo["transfer"], cash=mo["cash"],
+             paid=mo["transfer"] + mo["cash"], daily_minutes=daily)
+    r["total"] = r["regular"] + r["overtime"] + mgmt  # 应付 = 基本工资(或直接金额) + 加班费 + 管理费
     return r
 
 

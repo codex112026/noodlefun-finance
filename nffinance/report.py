@@ -11,6 +11,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from . import payroll as P
+from . import yearly
 from .db import CHANNELS
 from .i18n import fmt_eur
 from .paths import resource_path
@@ -237,5 +238,48 @@ def build_monthly(path, db, year, month, tr):
         cats[payroll_label(tr, basis)] = pay_total
     story.append(Paragraph(tr("summary"), st["h"]))
     _summary_blocks(story, st, tr, _sum_channels(rows), cats, width)
+    foot = _footer(tr)
+    doc.build(story, onFirstPage=foot, onLaterPages=foot)
+
+
+def build_yearly(path, db, year, tr):
+    """年报：每月收入 / 支出 / 节余 / 累计节余，全年按渠道、按类别合计，以及全年结余。"""
+    st = _styles()
+    width = A4[0] - 3 * cm
+    basis = db.get_setting("payroll_basis", "payable")
+    ov = yearly.year_overview(db, year, basis)
+    doc = SimpleDocTemplate(path, pagesize=A4, leftMargin=1.5 * cm, rightMargin=1.5 * cm, topMargin=1.5 * cm,
+                            bottomMargin=1.8 * cm, title=f"{tr('report_yearly')} {year}")
+    story = [_header(tr("report_yearly"), str(year), width, st), Spacer(1, 8)]
+    data = [[tr("month"), tr("income"), tr("year_expense_all"), tr("year_of_which_pay"), tr("month_balance_col"),
+             tr("cum_balance")]]
+    for x in ov["months"]:
+        data.append([f"{x['m']:02d} / {year}", fmt_eur(x["income"]), fmt_eur(x["expense"]), fmt_eur(x["payroll"]),
+                     fmt_eur(x["balance"]), fmt_eur(x["cum"])])
+    t = ov["total"]
+    data.append([tr("year_total"), fmt_eur(t["income"]), fmt_eur(t["expense"]), fmt_eur(t["payroll"]),
+                 fmt_eur(t["balance"]), fmt_eur(t["balance"])])
+    story.append(_table(data, [width * 0.14] + [width * 0.172] * 5, num_cols=(1, 2, 3, 4, 5)))
+    cats = dict(ov["categories"])
+    if ov["payroll_total"]:
+        cats[payroll_label(tr, basis)] = ov["payroll_total"]
+    story.append(Paragraph(tr("by_channel"), st["h"]))
+    ch = [[tr("channel"), tr("amount")]] + [[tr(c), fmt_eur(ov["channels"][c])] for c in CHANNELS]
+    ch.append([tr("total_income"), fmt_eur(t["income"])])
+    story.append(_table(ch, [width * 0.6, width * 0.4], num_cols=(1,)))
+    story.append(Paragraph(tr("by_category"), st["h"]))
+    cat = [[tr("category"), tr("amount")]] + [[k, fmt_eur(v)] for k, v in cats.items()]
+    if not cats:
+        cat.append([tr("no_data"), ""])
+    cat.append([tr("total_expenses"), fmt_eur(t["expense"])])
+    story.append(_table(cat, [width * 0.6, width * 0.4], num_cols=(1,)))
+    story.append(Spacer(1, 10))
+    bal = Table([[f"{tr('year_balance')} {year}", fmt_eur(t["balance"])]], colWidths=[width * 0.6, width * 0.4])
+    bal.setStyle(TableStyle([
+        ("FONTNAME", (0, 0), (-1, -1), _font()), ("FONTSIZE", (0, 0), (-1, -1), 12),
+        ("BACKGROUND", (0, 0), (-1, -1), LIGHT), ("BOX", (0, 0), (-1, -1), 0.8, RED),
+        ("ALIGN", (1, 0), (1, 0), "RIGHT"), ("TOPPADDING", (0, 0), (-1, -1), 7), ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+    ]))
+    story.append(bal)
     foot = _footer(tr)
     doc.build(story, onFirstPage=foot, onLaterPages=foot)

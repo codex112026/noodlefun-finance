@@ -75,6 +75,8 @@ class Database:
                 ot_minutes INTEGER NOT NULL DEFAULT 0,   -- 加班时间（分钟，另计）
                 transfer INTEGER NOT NULL DEFAULT 0,     -- 转账金额（分）
                 cash INTEGER NOT NULL DEFAULT 0,         -- 现金金额（分）
+                manual_amount INTEGER NOT NULL DEFAULT 0, -- 直接输入的金额（分）（mode=manual 时，不按公式计算）
+                mgmt_fee INTEGER NOT NULL DEFAULT 0,     -- 管理费（分）
                 PRIMARY KEY(worker_id, ym)
             );
             CREATE TABLE IF NOT EXISTS bank_imports(
@@ -101,6 +103,11 @@ class Database:
             self.conn.execute("ALTER TABLE workers ADD COLUMN ot_mult REAL NOT NULL DEFAULT 1.5")
         if "active" not in cols:
             self.conn.execute("ALTER TABLE workers ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+        pcols = {r["name"] for r in self.conn.execute("PRAGMA table_info(payroll_months)")}
+        if "manual_amount" not in pcols:
+            self.conn.execute("ALTER TABLE payroll_months ADD COLUMN manual_amount INTEGER NOT NULL DEFAULT 0")
+        if "mgmt_fee" not in pcols:
+            self.conn.execute("ALTER TABLE payroll_months ADD COLUMN mgmt_fee INTEGER NOT NULL DEFAULT 0")
         self.conn.commit()
 
     # ---- 金额一律以「分」存储（整数），避免浮点误差 ----
@@ -255,23 +262,26 @@ class Database:
             [wid, f"{y}-{m:02d}", int(cents)])
         self.conn.commit()
 
+    _MONTH_KEYS = ("mode", "total_minutes", "ot_minutes", "transfer", "cash", "manual_amount", "mgmt_fee")
+
     def get_month(self, wid, y, m) -> dict:
         r = self.conn.execute("SELECT * FROM payroll_months WHERE worker_id=? AND ym=?",
                               [wid, f"{y}-{m:02d}"]).fetchone()
         if r:
-            return {k: r[k] for k in ("mode", "total_minutes", "ot_minutes", "transfer", "cash")}
-        return {"mode": "daily", "total_minutes": 0, "ot_minutes": 0, "transfer": 0, "cash": 0}
+            return {k: r[k] for k in self._MONTH_KEYS}
+        return {"mode": "daily", "total_minutes": 0, "ot_minutes": 0, "transfer": 0, "cash": 0,
+                "manual_amount": 0, "mgmt_fee": 0}
 
     def set_month(self, wid, y, m, **fields):
         cur = self.get_month(wid, y, m)
         cur.update(fields)
         self.conn.execute(
-            "INSERT INTO payroll_months(worker_id,ym,mode,total_minutes,ot_minutes,transfer,cash) "
-            "VALUES(?,?,?,?,?,?,?) ON CONFLICT(worker_id,ym) DO UPDATE SET mode=excluded.mode, "
-            "total_minutes=excluded.total_minutes, ot_minutes=excluded.ot_minutes, "
-            "transfer=excluded.transfer, cash=excluded.cash",
+            "INSERT INTO payroll_months(worker_id,ym,mode,total_minutes,ot_minutes,transfer,cash,manual_amount,mgmt_fee) "
+            "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(worker_id,ym) DO UPDATE SET mode=excluded.mode, "
+            "total_minutes=excluded.total_minutes, ot_minutes=excluded.ot_minutes, transfer=excluded.transfer, "
+            "cash=excluded.cash, manual_amount=excluded.manual_amount, mgmt_fee=excluded.mgmt_fee",
             [wid, f"{y}-{m:02d}", cur["mode"], int(cur["total_minutes"]), int(cur["ot_minutes"]),
-             int(cur["transfer"]), int(cur["cash"])])
+             int(cur["transfer"]), int(cur["cash"]), int(cur["manual_amount"]), int(cur["mgmt_fee"])])
         self.conn.commit()
 
     def months_with_data(self, wid) -> list:
@@ -280,6 +290,31 @@ class Database:
             "SELECT ym FROM payroll_months WHERE worker_id=? UNION SELECT ym FROM overtime WHERE worker_id=?",
             [wid, wid, wid]).fetchall()
         return sorted(r["ym"] for r in rows)
+
+    # ---- 全年统计 ----
+    def revenue_by_month(self, y: int) -> dict:
+        rows = self.conn.execute(
+            "SELECT substr(date,6,2) m, SUM(cash+card+lieferando+foodora+wolt) t FROM revenue "
+            "WHERE date>=? AND date<? GROUP BY m", [f"{y}-01-01", f"{y + 1}-01-01"]).fetchall()
+        return {int(r["m"]): r["t"] or 0 for r in rows}
+
+    def expense_by_month(self, y: int) -> dict:
+        rows = self.conn.execute(
+            "SELECT substr(date,6,2) m, SUM(amount) t FROM expenses WHERE date>=? AND date<? GROUP BY m",
+            [f"{y}-01-01", f"{y + 1}-01-01"]).fetchall()
+        return {int(r["m"]): r["t"] or 0 for r in rows}
+
+    def revenue_channel_totals(self, y: int) -> dict:
+        r = self.conn.execute(
+            "SELECT " + ",".join(f"COALESCE(SUM({c}),0) {c}" for c in CHANNELS) + " FROM revenue WHERE date>=? AND date<?",
+            [f"{y}-01-01", f"{y + 1}-01-01"]).fetchone()
+        return {c: r[c] for c in CHANNELS}
+
+    def expense_category_totals(self, y: int) -> dict:
+        rows = self.conn.execute(
+            "SELECT category, SUM(amount) t FROM expenses WHERE date>=? AND date<? GROUP BY category ORDER BY category",
+            [f"{y}-01-01", f"{y + 1}-01-01"]).fetchall()
+        return {r["category"]: r["t"] for r in rows}
 
     # ---- 银行流水导入 ----
     def imported_hashes(self) -> set:
