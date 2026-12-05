@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
+from .i18n import fmt_eur
+
 DATE_KEYS = ["buchungsdatum", "buchungstag", "buchungsdat", "booking date", "bookingdate", "datum", "date",
              "valuta", "value date", "日期", "buchung"]
 AMOUNT_KEYS = ["betrag", "umsatz", "amount", "summe", "金额"]
@@ -33,6 +35,8 @@ class Txn:
     desc: str
     key: str = ""       # 去重用的指纹
     done: bool = False  # 之前已导入过
+    auto: bool = False  # 软件自动计算出来的行（不在银行文件里），如刷卡手续费差额
+    off: bool = False   # 自动行默认不勾选（需要用户先核对）
 
 
 # ------------------------------------------------------------------ 读文件
@@ -257,3 +261,54 @@ def is_internal(desc: str) -> bool:
     """取现 / 存现等资金转移：通常不是支出或营业额，默认不勾选。"""
     d = desc.lower()
     return any(k in d for k in INTERNAL_HINTS)
+
+
+# ------------------------------------------------------------------ 刷卡结算 → 自动生成手续费支出
+CARD_FEE_CATEGORY = "刷卡机手续费"
+_SETTLE_RE = re.compile(r"/REF\s+(\d+)\s+(\d{2})(\d{2})(\d{2})\b")
+_AMT = r"(\d[\d\s]*,\d{2})(?=\s|/|$)"  # 银行会在长数字中间插空格，如 '1575 1,60' = 15751,60
+_RE_B, _RE_D, _RE_U = (re.compile(rf"/{k}\s+{_AMT}") for k in "BDU")
+
+
+def _cents_of(txt: str) -> int:
+    return int((Decimal(re.sub(r"\s", "", txt).replace(",", ".")) * 100).quantize(Decimal(1), ROUND_HALF_UP))
+
+
+def card_settlement(tx):
+    """Global Payments 结算入账。银行说明格式：'KOMB /REF 编号 DDMMYY /B 总额 /D Disagio /U 增值税'。
+    （已用 Global Payments 结算单核对：/B = 终端刷卡总额，/D = Disagio（不含税），/U = 增值税。）
+    返回 dict(ref_no, ref_date, gross, disagio, ust)（金额为分），不是结算入账或解析不全返回 None。"""
+    if tx.cents <= 0 or "global payments" not in tx.desc.lower():
+        return None
+    m = _SETTLE_RE.search(tx.desc)
+    b, d, u = _RE_B.search(tx.desc), _RE_D.search(tx.desc), _RE_U.search(tx.desc)
+    if not (m and b and d and u):
+        return None
+    try:
+        ref_date = date(2000 + int(m.group(4)), int(m.group(3)), int(m.group(2)))
+        return {"ref_no": m.group(1), "ref_date": ref_date, "gross": _cents_of(b.group(1)),
+                "disagio": _cents_of(d.group(1)), "ust": _cents_of(u.group(1))}
+    except (ValueError, InvalidOperation):
+        return None
+
+
+def card_fee_txns(txns):
+    """为每笔刷卡结算入账生成「手续费 = 终端刷卡总额(/B) − 实际到账」支出行（即 Disagio + 增值税 − DCC 返还）。
+    支出日期 = 到账日期。交叉检查：手续费与 /D + /U 相差超过 5 € 时不生成（说明格式可能变了）。
+    返回 [(插入位置下标, Txn)]。"""
+    out = []
+    for i, tx in enumerate(txns):
+        st = card_settlement(tx)
+        if not st:
+            continue
+        fee = st["gross"] - tx.cents
+        listed = st["disagio"] + st["ust"]
+        if fee <= 0 or abs(fee - listed) > 500:
+            continue
+        dcc = listed - fee  # DCC 返还（>0 表示结算单里有 DCC-Rabatt）
+        desc = (f"Kartengebühr Global Payments | Abrechnung per {st['ref_date']:%d.%m.%Y}: "
+                f"Umsatz {fmt_eur(st['gross'])} − Auszahlung {fmt_eur(tx.cents)} "
+                f"(Disagio {fmt_eur(st['disagio'])} + USt {fmt_eur(st['ust'])}" + (f" − DCC {fmt_eur(dcc)}" if dcc else "") + ")")
+        key = hashlib.sha1(f"cardfee|{st['ref_no']}".encode("utf-8")).hexdigest()
+        out.append((i, Txn(tx.date, -fee, desc, key, auto=True)))
+    return out

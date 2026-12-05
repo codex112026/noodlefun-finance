@@ -340,6 +340,7 @@ _T = {
                        "de": "Ausgabenliste (Einzelposten) in den Monatsbericht aufnehmen?\n\nOhne Liste erscheinen nur die Ausgaben nach Kategorie."},
     "pdf_with_detail": {"zh": "附上明细", "de": "Mit Einzelposten"},
     "pdf_without_detail": {"zh": "不附明细", "de": "Ohne Einzelposten"},
+    "bank_auto_fee": {"zh": "自动计算：刷卡总额(/B)−到账", "de": "Automatisch: Umsatz (/B) − Auszahlung"},
     "records_n": {"zh": "{n} 条", "de": "{n} Einträge"},
 }
 

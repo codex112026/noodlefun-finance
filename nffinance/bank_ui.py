@@ -205,6 +205,10 @@ class BankImportDialog(QDialog):
         m = self.mapping()
         self.txns, self._skipped = B.build_txns(self.rows, self.header_row.value() - 1, m["date"], m["amount"],
                                           m["credit"], m["desc"], m["reverse"])
+        # 刷卡结算：按银行说明里的 /B /D /U 自动生成手续费支出行，插在对应入账行之后
+        extra = B.card_fee_txns(self.txns)
+        for idx, ftx in sorted(extra, key=lambda x: x[0], reverse=True):
+            self.txns.insert(idx + 1, ftx)
         done = self.db.imported_hashes()
         for tx in self.txns:
             tx.done = tx.key in done
@@ -225,7 +229,7 @@ class BankImportDialog(QDialog):
             chk = QTableWidgetItem()
             chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
             internal = B.is_internal(tx.desc)
-            on = (not tx.done) and tx.cents < 0 and not internal
+            on = (not tx.done) and tx.cents < 0 and not internal and not tx.off
             chk.setCheckState(Qt.Checked if on else Qt.Unchecked)
             if tx.done or tx.cents == 0:
                 chk.setFlags(Qt.ItemIsEnabled)
@@ -239,7 +243,9 @@ class BankImportDialog(QDialog):
             desc.setToolTip(tx.desc)
             self.table.setItem(r, 3, desc)
             self.table.setItem(r, 4, QTableWidgetItem(t("bank_income") if tx.cents > 0 else t("bank_expense")))
-            status = t("bank_done_row") if tx.done else (t("bank_internal") if internal else t("bank_new"))
+            status = t("bank_done_row") if tx.done else (
+                t("bank_auto_fee") if tx.auto
+                else (t("bank_internal") if internal else t("bank_new")))
             self.table.setItem(r, 6, QTableWidgetItem(status))
             if tx.cents > 0:
                 combo = QComboBox()
@@ -250,7 +256,7 @@ class BankImportDialog(QDialog):
                 combo = QComboBox()
                 combo.setEditable(True)
                 combo.addItems(cats)
-                combo.setEditText(self.db.get_rule(B.rule_key(tx.desc)) or "")
+                combo.setEditText(self.db.get_rule(B.rule_key(tx.desc)) or (B.CARD_FEE_CATEGORY if tx.auto else ""))
             combo.setEnabled(not tx.done and tx.cents != 0)
             self.table.setCellWidget(r, 5, combo)
             if tx.done:
