@@ -1,5 +1,6 @@
 import os
 from datetime import datetime, date as _date
+from xml.sax.saxutils import escape as _esc
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -8,7 +9,7 @@ from reportlab.lib.units import cm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import Image, KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from . import payroll as P
 from . import yearly
@@ -113,7 +114,7 @@ def _payroll_table(prow, tr, st, width):
     data = [[tr("worker"), tr("sum_payable"), tr("transfer"), tr("cash_paid"), tr("sum_paid"), tr("sum_cum")]]
     for w, r in prow:
         name = w["name"] + ("" if w["active"] else f" ({tr('status_left')})")
-        data.append([Paragraph(name, st["cell"]), fmt_eur(r["total"]), fmt_eur(r["transfer"]), fmt_eur(r["cash"]),
+        data.append([Paragraph(_esc(name), st["cell"]), fmt_eur(r["total"]), fmt_eur(r["transfer"]), fmt_eur(r["cash"]),
                      fmt_eur(r["paid"]), fmt_eur(r["cum"])])
     data.append([tr("total"), fmt_eur(sum(r["total"] for _w, r in prow)), fmt_eur(sum(r["transfer"] for _w, r in prow)),
                  fmt_eur(sum(r["cash"] for _w, r in prow)), fmt_eur(sum(r["paid"] for _w, r in prow)),
@@ -133,7 +134,7 @@ def _cat_totals(exps):
     return dict(sorted(out.items()))
 
 
-def _summary_blocks(story, st, tr, ch_totals, cat_totals, width):
+def _summary_blocks(story, st, tr, ch_totals, cat_totals, width, overview=None):
     income = sum(ch_totals.values())
     spent = sum(cat_totals.values())
     story.append(Paragraph(tr("by_channel"), st["h"]))
@@ -153,6 +154,11 @@ def _summary_blocks(story, st, tr, ch_totals, cat_totals, width):
         ("BACKGROUND", (0, 0), (-1, -1), LIGHT), ("BOX", (0, 0), (-1, -1), 0.8, RED),
         ("ALIGN", (1, 0), (1, 0), "RIGHT"), ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
     ]))
+    if overview:  # 总数一览：紧贴结余上方，并与结余保持在同一页
+        t = _table([[tr("overview"), tr("amount")]] + [[k, fmt_eur(v)] for k, v in overview],
+                   [width * 0.6, width * 0.4], num_cols=(1,), total_row=False)
+        story.append(KeepTogether([t, Spacer(1, 8), bal]))
+        return
     story.append(bal)
 
 
@@ -161,7 +167,7 @@ def _exp_table(exps, st, tr, width):
     data = [[tr("date"), tr("category"), tr("note"), tr("amount")]]
     for e in exps:
         d = _date.fromisoformat(e["date"]).strftime("%d.%m.%Y")
-        data.append([d, Paragraph(e["category"], cell), Paragraph(e["note"] or "", cell), fmt_eur(e["amount"])])
+        data.append([d, Paragraph(_esc(e["category"]), cell), Paragraph(_esc(e["note"] or ""), cell), fmt_eur(e["amount"])])
     if not exps:
         return Paragraph(tr("no_data"), cell)
     data.append(["", "", tr("total"), fmt_eur(sum(e["amount"] for e in exps))])
@@ -183,7 +189,7 @@ def build_daily(path, db, iso_date, tr):
     story.append(_table(data, [width * 0.6, width * 0.4], num_cols=(1,)))
     if rev and rev["note"]:
         story.append(Spacer(1, 4))
-        story.append(Paragraph(f"{tr('note')}: {rev['note']}", st["cell"]))
+        story.append(Paragraph(f"{tr('note')}: {_esc(rev['note'])}", st["cell"]))
     exps = db.expenses_on(iso_date)
     story.append(Paragraph(tr("expense_list"), st["h"]))
     story.append(_exp_table(exps, st, tr, width))
@@ -200,7 +206,7 @@ def build_daily(path, db, iso_date, tr):
     doc.build(story, onFirstPage=foot, onLaterPages=foot)
 
 
-def build_monthly(path, db, year, month, tr):
+def build_monthly(path, db, year, month, tr, include_expense_detail=True):
     st = _styles()
     width = A4[0] - 3 * cm
     doc = SimpleDocTemplate(path, pagesize=A4, leftMargin=1.5 * cm, rightMargin=1.5 * cm,
@@ -225,8 +231,9 @@ def build_monthly(path, db, year, month, tr):
     else:
         story.append(Paragraph(tr("no_data"), st["cell"]))
 
-    story.append(Paragraph(tr("expense_list"), st["h"]))
-    story.append(_exp_table(exps, st, tr, width))
+    if include_expense_detail:  # 不含明细时，只在汇总里显示「按类别的支出」
+        story.append(Paragraph(tr("expense_list"), st["h"]))
+        story.append(_exp_table(exps, st, tr, width))
     prow = P.month_rows(db, year, month)
     basis = db.get_setting("payroll_basis", "payable")
     cats = _cat_totals(exps)
@@ -237,7 +244,16 @@ def build_monthly(path, db, year, month, tr):
     if pay_total:
         cats[payroll_label(tr, basis)] = pay_total
     story.append(Paragraph(tr("summary"), st["h"]))
-    _summary_blocks(story, st, tr, _sum_channels(rows), cats, width)
+    regular = sum(e["amount"] for e in exps)
+    overview = [(tr("total_income"), sum(_sum_channels(rows).values())),
+                (tr("total_expenses"), regular + pay_total),
+                ("   " + tr("ov_regular"), regular),
+                ("   " + tr("ov_payroll") + f" ({tr('basis_payable') if basis == 'payable' else tr('basis_paid')})", pay_total)]
+    if prow:
+        overview += [(tr("payroll_expense") + " · " + tr("sum_payable"), sum(r["total"] for _w, r in prow)),
+                     (tr("payroll_expense") + " · " + tr("sum_paid"), sum(r["paid"] for _w, r in prow)),
+                     (tr("payroll_expense") + " · " + tr("sum_cum"), sum(r["cum"] for _w, r in prow))]
+    _summary_blocks(story, st, tr, _sum_channels(rows), cats, width, overview)
     foot = _footer(tr)
     doc.build(story, onFirstPage=foot, onLaterPages=foot)
 

@@ -585,11 +585,20 @@ class SummaryTab(QWidget):
 
     def export_month(self):
         y, m = self.month.ym()
+        box = QMessageBox(QMessageBox.Question, "PDF", self.tr("pdf_ask_detail"), parent=self)
+        b_with = box.addButton(self.tr("pdf_with_detail"), QMessageBox.AcceptRole)
+        b_without = box.addButton(self.tr("pdf_without_detail"), QMessageBox.AcceptRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(b_with)
+        box.exec()
+        if box.clickedButton() not in (b_with, b_without):
+            return  # 取消
+        with_detail = box.clickedButton() is b_with
         path = self._ask_path(os.path.join(os.path.expanduser("~"), "Documents", f"NoodleFun_{y}-{m:02d}.pdf"))
         if not path:
             return
         try:
-            report.build_monthly(path, self.db, y, m, self.tr)
+            report.build_monthly(path, self.db, y, m, self.tr, include_expense_detail=with_detail)
         except Exception as e:  # noqa: BLE001
             QMessageBox.critical(self, "PDF", self.tr("pdf_error") + str(e))
             return

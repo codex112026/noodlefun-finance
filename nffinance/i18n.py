@@ -333,6 +333,13 @@ _T = {
     "search_ph": {"zh": "关键字：日期、类别、备注、金额（多个词用空格）", "de": "Stichwort: Datum, Kategorie, Notiz, Betrag (mehrere Wörter mit Leerzeichen)"},
     "search_all": {"zh": "搜索全部日期", "de": "Alle Zeiträume durchsuchen"},
     "confirm_delete_n": {"zh": "确定删除所选的 {n} 条记录吗？", "de": "Die {n} ausgewählten Einträge wirklich löschen?"},
+    "overview": {"zh": "总数一览", "de": "Gesamtübersicht"},
+    "ov_regular": {"zh": "其中 日常支出（不含工资）", "de": "davon laufende Ausgaben (ohne Löhne)"},
+    "ov_payroll": {"zh": "其中 工资支出", "de": "davon Lohnausgaben"},
+    "pdf_ask_detail": {"zh": "月报里要附上「支出明细」吗？\n\n不附的话，只显示汇总里「按类别的支出」。",
+                       "de": "Ausgabenliste (Einzelposten) in den Monatsbericht aufnehmen?\n\nOhne Liste erscheinen nur die Ausgaben nach Kategorie."},
+    "pdf_with_detail": {"zh": "附上明细", "de": "Mit Einzelposten"},
+    "pdf_without_detail": {"zh": "不附明细", "de": "Ohne Einzelposten"},
     "records_n": {"zh": "{n} 条", "de": "{n} Einträge"},
 }
 
