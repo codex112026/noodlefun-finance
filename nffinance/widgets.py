@@ -199,6 +199,27 @@ def cell(text, right=False, bold=False):
     return it
 
 
+SORT_ROLE = Qt.UserRole + 2
+
+
+class SortItem(QTableWidgetItem):
+    """按 SORT_ROLE 里的值排序（日期按 ISO、金额按分），没有时按文字（不分大小写）。"""
+
+    def __lt__(self, other):
+        a, b = self.data(SORT_ROLE), other.data(SORT_ROLE)
+        if a is not None and b is not None:
+            return a < b
+        return self.text().casefold() < other.text().casefold()
+
+
+def sort_cell(text, key, right=False):
+    it = SortItem(text)
+    it.setData(SORT_ROLE, key)
+    if right:
+        it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    return it
+
+
 def qd(d: _date) -> QDate:
     return QDate(d.year, d.month, d.day)
 

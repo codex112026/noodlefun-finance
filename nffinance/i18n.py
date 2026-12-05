@@ -327,6 +327,13 @@ _T = {
     "report_yearly": {"zh": "年报", "de": "Jahresbericht"},
     "year_basis": {"zh": "工资计入方式：{b}（可在“汇总与报表”页修改）", "de": "Löhne gezählt als: {b} (änderbar unter „Auswertung & Berichte“)"},
     "new_name": {"zh": "新增", "de": "Neu"},
+    "date_from": {"zh": "从", "de": "Von"},
+    "date_to": {"zh": "到", "de": "Bis"},
+    "search": {"zh": "搜索", "de": "Suche"},
+    "search_ph": {"zh": "关键字：日期、类别、备注、金额（多个词用空格）", "de": "Stichwort: Datum, Kategorie, Notiz, Betrag (mehrere Wörter mit Leerzeichen)"},
+    "search_all": {"zh": "搜索全部日期", "de": "Alle Zeiträume durchsuchen"},
+    "confirm_delete_n": {"zh": "确定删除所选的 {n} 条记录吗？", "de": "Die {n} ausgewählten Einträge wirklich löschen?"},
+    "records_n": {"zh": "{n} 条", "de": "{n} Einträge"},
 }
 
 

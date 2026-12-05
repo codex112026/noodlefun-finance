@@ -7,9 +7,9 @@ from datetime import date as _date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from PySide6.QtCore import QDate, QEvent, QObject, QRegularExpression, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QDesktopServices, QIcon, QRegularExpressionValidator
+from PySide6.QtGui import QAction, QDesktopServices, QIcon, QKeySequence, QRegularExpressionValidator, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QComboBox, QDateEdit, QDialog, QFileDialog, QFormLayout,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QMainWindow, QMessageBox,
     QProgressDialog, QPushButton, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
@@ -24,11 +24,12 @@ from .db import CHANNELS, Database
 from .i18n import LANGS, Translator, fmt_eur
 from pathlib import Path
 
+from .search import matches
 from .paths import configured_data_dir, default_data_dir, resource_path, save_data_dir
 from .version import __version__
 from .widgets import (
     CategoryDelegate, DateDelegate, MoneyDelegate, MoneyEdit, MonthPicker, NavCombo, NavDateEdit, cell, input_text,
-    iso, link_enter, make_table, parse_cents, qd,
+    iso, link_enter, make_table, parse_cents, qd, sort_cell,
 )
 
 
@@ -250,7 +251,22 @@ class ExpenseTab(QWidget):
         lay.addWidget(self.btn_add)
 
         self.month = MonthPicker()
+        self.d_from, self.d_to = NavDateEdit(), NavDateEdit()
+        for e in (self.d_from, self.d_to):
+            e.setCalendarPopup(True)
+            e.setDisplayFormat("dd.MM.yyyy")
+        self.search = QLineEdit()
+        self.search.setPlaceholderText(t("search_ph"))
+        self.search.setClearButtonEnabled(True)
+        self.search.setMinimumWidth(320)
+        self.search_all = QCheckBox(t("search_all"))
+        self._sort = (0, Qt.AscendingOrder)
         self.table = make_table([t("date"), t("category"), t("note"), t("amount")], editable=True)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)  # Ctrl/Shift + 点击多选
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionsClickable(True)
+        hdr.setSortIndicatorShown(True)
+        hdr.sectionClicked.connect(self.on_sort)
         self.table.setItemDelegateForColumn(0, DateDelegate(self.table))
         self.table.setItemDelegateForColumn(1, CategoryDelegate(db, self.table))
         self.table.setItemDelegateForColumn(3, MoneyDelegate(self.table))
@@ -259,24 +275,43 @@ class ExpenseTab(QWidget):
         bar = QHBoxLayout()
         bar.addWidget(QLabel(t("month")))
         bar.addWidget(self.month)
+        bar.addSpacing(12)
+        bar.addWidget(QLabel(t("date_from")))
+        bar.addWidget(self.d_from)
+        bar.addWidget(QLabel(t("date_to")))
+        bar.addWidget(self.d_to)
         bar.addStretch()
         bar.addWidget(self.lbl_total)
+        sbar = QHBoxLayout()
+        sbar.addWidget(QLabel(t("search")))
+        sbar.addWidget(self.search)
+        sbar.addWidget(self.search_all)
+        sbar.addStretch()
         top = QHBoxLayout()
         top.addWidget(box)
         top.addStretch()
         main = QVBoxLayout(self)
         main.addLayout(top)
         main.addLayout(bar)
+        main.addLayout(sbar)
         main.addWidget(self.table, 1)
         main.addWidget(self.btn_del, 0, Qt.AlignLeft)
 
         self.btn_cat.clicked.connect(self.manage)
         self.btn_add.clicked.connect(self.add)
         self.btn_del.clicked.connect(self.remove)
-        self.month.dateChanged.connect(self.reload)
+        self.month.dateChanged.connect(self.on_month)
+        self.d_from.dateChanged.connect(lambda _d: self.on_range(True))
+        self.d_to.dateChanged.connect(lambda _d: self.on_range(False))
+        self.search.textChanged.connect(lambda _t: self.reload())
+        self.search_all.toggled.connect(lambda _c: self.reload())
         self.table.itemChanged.connect(self.on_item_changed)
+        sc = QShortcut(QKeySequence(Qt.Key_Delete), self.table)
+        sc.setContext(Qt.WidgetShortcut)
+        sc.activated.connect(self.remove)
         link_enter([self.date, self.cat, self.amount, self.note], self.ask_add)
         self.refresh_categories()
+        self.set_month_range(*self.month.ym())
         self.reload()
 
     def refresh_categories(self):
@@ -308,6 +343,54 @@ class ExpenseTab(QWidget):
             self.add()
             self.cat.setFocus(Qt.TabFocusReason)
 
+    # ---- 日期范围：默认整月，可改成任意起止日（单日：两个日期选同一天）----
+    def set_month_range(self, y, m):
+        first = QDate(y, m, 1)
+        self.set_range(first, first.addMonths(1).addDays(-1))
+
+    def set_range(self, d1, d2):
+        for e, d in ((self.d_from, d1), (self.d_to, d2)):
+            e.blockSignals(True)
+            e.setDate(d)
+            e.blockSignals(False)
+
+    def on_month(self, _d=None):
+        self.set_month_range(*self.month.ym())
+        self.reload()
+
+    def on_range(self, from_changed):
+        if self.d_from.date() > self.d_to.date():  # 起始晚于结束时，另一端跟着走
+            (self.d_to if from_changed else self.d_from).blockSignals(True)
+            (self.d_to if from_changed else self.d_from).setDate(
+                self.d_from.date() if from_changed else self.d_to.date())
+            (self.d_to if from_changed else self.d_from).blockSignals(False)
+        self.reload()
+
+    def ensure_visible(self, d):
+        """新增/改日期后，若该日期不在当前显示范围内，切到该日期所在的整月。"""
+        if self.search_all.isChecked() and self.search.text().strip():
+            return
+        if not (self.d_from.date() <= d <= self.d_to.date()):
+            self.month.blockSignals(True)
+            self.month.setDate(d)
+            self.month.blockSignals(False)
+            self.set_month_range(d.year(), d.month())
+
+    # ---- 排序：点表头排序，再点一次反向 ----
+    def on_sort(self, col):
+        order = self._sort[1]
+        if col == self._sort[0]:
+            order = Qt.DescendingOrder if order == Qt.AscendingOrder else Qt.AscendingOrder
+        else:
+            order = Qt.AscendingOrder
+        self._sort = (col, order)
+        self.apply_sort()
+
+    def apply_sort(self):
+        col, order = self._sort
+        self.table.sortItems(col, order)
+        self.table.horizontalHeader().setSortIndicator(col, order)
+
     def add(self):
         if not self.cat.currentText():
             QMessageBox.information(self, self.tr("add"), self.tr("need_category"))
@@ -317,51 +400,65 @@ class ExpenseTab(QWidget):
         self.db.add_expense(iso(self.date.date()), self.cat.currentText(), self.amount.cents(), self.note.text())
         self.amount.clear()
         self.note.clear()
-        self.month.setDate(self.date.date())
+        self.ensure_visible(self.date.date())
         self.reload()
         self.changed.emit()
         self.window().statusBar().showMessage(self.tr("saved"), 3000)
 
     def remove(self):
-        row = self.table.currentRow()
-        if row < 0:
+        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        ids = [self.table.item(r, 0).data(Qt.UserRole + 1) for r in rows]
+        if not ids:
             return
-        if QMessageBox.question(self, self.tr("delete"), self.tr("confirm_delete")) == QMessageBox.Yes:
-            self.db.delete_expense(self.table.item(row, 0).data(Qt.UserRole + 1))
+        msg = self.tr("confirm_delete") if len(ids) == 1 else self.tr("confirm_delete_n", n=len(ids))
+        if QMessageBox.question(self, self.tr("delete"), msg) == QMessageBox.Yes:
+            self.db.delete_expenses(ids)
             self.reload()
             self.changed.emit()
 
     def reload(self):
-        y, m = self.month.ym()
-        rows = self.db.expenses_in_month(y, m)
+        q = self.search.text()
+        if q.strip() and self.search_all.isChecked():
+            rows = self.db.expenses_all()
+        else:
+            rows = self.db.expenses_between(iso(self.d_from.date()), iso(self.d_to.date()))
+        if q.strip():
+            rows = [r for r in rows if matches(r, q)]
         self._loading = True
         self.table.setRowCount(0)
         for r in rows:
             i = self.table.rowCount()
             self.table.insertRow(i)
-            it = cell(_date.fromisoformat(r["date"]).strftime("%d.%m.%Y"))
+            it = sort_cell(_date.fromisoformat(r["date"]).strftime("%d.%m.%Y"), (r["date"], r["id"]))
             it.setData(Qt.UserRole, r["date"])
             it.setData(Qt.UserRole + 1, r["id"])
             self.table.setItem(i, 0, it)
-            self.table.setItem(i, 1, cell(r["category"]))
-            self.table.setItem(i, 2, cell(r["note"]))
-            am = cell(fmt_eur(r["amount"]), right=True)
+            self.table.setItem(i, 1, sort_cell(r["category"], r["category"].casefold()))
+            self.table.setItem(i, 2, sort_cell(r["note"], r["note"].casefold()))
+            am = sort_cell(fmt_eur(r["amount"]), r["amount"], right=True)
             am.setData(Qt.UserRole, r["amount"])
             self.table.setItem(i, 3, am)
+        self.apply_sort()
         self._loading = False
-        self.lbl_total.setText(f"{self.tr('total_expenses')}: {fmt_eur(sum(r['amount'] for r in rows))}")
+        self.lbl_total.setText(
+            f"{self.tr('total_expenses')}: {fmt_eur(sum(r['amount'] for r in rows))}  ({self.tr('records_n', n=len(rows))})")
 
     # ---- 表格内双击编辑：改日期后记录跟着新日期走 ----
     def on_item_changed(self, item):
         if self._loading:
             return
-        QTimer.singleShot(0, lambda r=item.row(): self.apply_edit(r))
-
-    def apply_edit(self, row):
-        it0 = self.table.item(row, 0)
+        it0 = self.table.item(item.row(), 0)
         if it0 is None:
             return
-        eid, d = it0.data(Qt.UserRole + 1), it0.data(Qt.UserRole)
+        eid = it0.data(Qt.UserRole + 1)  # 按记录 id 定位，不受排序影响
+        QTimer.singleShot(0, lambda: self.apply_edit(eid))
+
+    def apply_edit(self, eid):
+        row = next((r for r in range(self.table.rowCount())
+                    if self.table.item(r, 0).data(Qt.UserRole + 1) == eid), None)
+        if row is None:
+            return
+        d = self.table.item(row, 0).data(Qt.UserRole)
         cat = self.table.item(row, 1).text()
         note = self.table.item(row, 2).text()
         cents = self.table.item(row, 3).data(Qt.UserRole) or 0
@@ -369,7 +466,7 @@ class ExpenseTab(QWidget):
             self.reload()
             return
         self.db.update_expense(eid, d, cat, cents, note)
-        self.month.setDate(QDate.fromString(d, "yyyy-MM-dd"))
+        self.ensure_visible(QDate.fromString(d, "yyyy-MM-dd"))
         self.reload()
         self.changed.emit()
         self.window().statusBar().showMessage(self.tr("saved"), 3000)

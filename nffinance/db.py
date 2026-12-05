@@ -193,6 +193,22 @@ class Database:
             "SELECT * FROM expenses WHERE date>=? AND date<? ORDER BY date, id", [s, e]
         ).fetchall()
 
+    def expenses_between(self, d1: str, d2: str):
+        """d1 到 d2（含两端，ISO 日期）之间的支出。"""
+        return self.conn.execute(
+            "SELECT * FROM expenses WHERE date>=? AND date<=? ORDER BY date, id", [d1, d2]
+        ).fetchall()
+
+    def expenses_all(self):
+        return self.conn.execute("SELECT * FROM expenses ORDER BY date, id").fetchall()
+
+    def delete_expenses(self, ids):
+        """批量删除（一次事务）。返回删除条数。"""
+        ids = [int(i) for i in ids]
+        self.conn.executemany("DELETE FROM expenses WHERE id=?", [(i,) for i in ids])
+        self.conn.commit()
+        return len(ids)
+
     def expenses_on(self, d: str):
         return self.conn.execute("SELECT * FROM expenses WHERE date=? ORDER BY id", [d]).fetchall()
 
