@@ -312,3 +312,34 @@ def card_fee_txns(txns):
         key = hashlib.sha1(f"cardfee|{st['ref_no']}".encode("utf-8")).hexdigest()
         out.append((i, Txn(tx.date, -fee, desc, key, auto=True)))
     return out
+
+
+def income_kind(desc: str):
+    """收入行的去向：('platform', 渠道) 外卖平台到账 / ('deposit', None) 现金存入银行 / ('revenue', 渠道) 其他。"""
+    d = desc.lower()
+    ch = guess_channel(desc)
+    if "global payments" in d and _SETTLE_RE.search(desc):   # 刷卡结算入账（已扣手续费的实际到账）
+        return "platform", "card"
+    if ch in ("lieferando", "foodora", "wolt"):
+        return "platform", ch
+    if "eigenerlag" in d:
+        return "deposit", None
+    return "revenue", ch
+
+
+# 平台打款通常在结算期结束后几天到账：用「到账日 − 惯常延迟」估计销售归属的月份（已用 10、11 月账单核对）
+PAYOUT_LAG_DAYS = {"lieferando": 3, "foodora": 5, "wolt": 3}
+
+
+def payout_period(desc: str, booking: date, channel: str) -> str:
+    """打款归属的销售月份 'YYYY-MM'。刷卡：取结算说明里的截止日（精确）；平台：到账日减去惯常延迟（估计）。"""
+    if channel == "card":
+        m = _SETTLE_RE.search(desc)
+        if m:
+            try:
+                d = date(2000 + int(m.group(4)), int(m.group(3)), int(m.group(2)))
+                return f"{d.year}-{d.month:02d}"
+            except ValueError:
+                pass
+    d = booking - timedelta(days=PAYOUT_LAG_DAYS.get(channel, 0))
+    return f"{d.year}-{d.month:02d}"

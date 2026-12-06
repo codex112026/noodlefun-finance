@@ -25,6 +25,9 @@ from .i18n import LANGS, Translator, fmt_eur
 from pathlib import Path
 
 from .search import matches
+from . import analysis as _an
+from .funds_ui import FundsTab
+from .profit_ui import ProfitTab
 from .paths import configured_data_dir, default_data_dir, resource_path, save_data_dir
 from .version import __version__
 from .widgets import (
@@ -487,6 +490,12 @@ class SummaryTab(QWidget):
         self.basis.addItem(t("basis_payable"), "payable")
         self.basis.addItem(t("basis_paid"), "paid")
         self.basis.setCurrentIndex(0 if db.get_setting("payroll_basis", "payable") == "payable" else 1)
+        self.rbasis = QComboBox()
+        self.rbasis.addItem(t("basis_cash"), "cash")
+        self.rbasis.addItem(t("basis_gross"), "gross")
+        self.rbasis.setCurrentIndex(0 if db.get_setting("report_basis", "cash") == "cash" else 1)
+        self.lbl_note = QLabel()
+        self.lbl_note.setWordWrap(True)
         self.lbl_bal = QLabel()
         f = self.lbl_bal.font()
         f.setBold(True)
@@ -505,6 +514,9 @@ class SummaryTab(QWidget):
         bar.addSpacing(16)
         bar.addWidget(QLabel(t("basis_label")))
         bar.addWidget(self.basis)
+        bar.addSpacing(16)
+        bar.addWidget(QLabel(t("income_basis_label")))
+        bar.addWidget(self.rbasis)
         bar.addStretch()
         bar.addWidget(QLabel(t("daily_report_date")))
         bar.addWidget(self.day)
@@ -520,9 +532,11 @@ class SummaryTab(QWidget):
         main.addLayout(tables, 1)
         main.addWidget(QLabel(t("pay_detail")))
         main.addWidget(self.t_pay)
+        main.addWidget(self.lbl_note)
         main.addWidget(self.lbl_bal, 0, Qt.AlignRight)
 
         self.basis.currentIndexChanged.connect(self.on_basis)
+        self.rbasis.currentIndexChanged.connect(self.on_rbasis)
         self.month.dateChanged.connect(self.reload)
         self.btn_month.clicked.connect(self.export_month)
         self.btn_day.clicked.connect(self.export_day)
@@ -530,10 +544,16 @@ class SummaryTab(QWidget):
 
     def reload(self):
         y, m = self.month.ym()
-        rows = self.db.revenues_in_month(y, m)
-        exps = self.db.expenses_in_month(y, m)
-        tot = {c: sum(r[c] for r in rows) for c in CHANNELS}
-        income = sum(tot.values())
+        ms = _an.month_summary(self.db, y, m)   # 收入口径（现金流 / 毛额）在设置里，和月报、年报一致
+        exps = ms["exps"]
+        tot = ms["channels"]
+        income = ms["income"]
+        note = ""
+        if ms["mode"] == "cash":
+            note = self.tr("cash_note")
+            if ms["missing"]:
+                note += "\n" + self.tr("missing_note", c=", ".join(self.tr(c) for c in ms["missing"]))
+        self.lbl_note.setText(note)
         self.t_ch.setRowCount(0)
         for c in CHANNELS:
             i = self.t_ch.rowCount()
@@ -550,6 +570,8 @@ class SummaryTab(QWidget):
         pay_total = P.payroll_expense(prow, basis)
         if pay_total:
             cats[report.payroll_label(self.tr, basis)] = pay_total
+        if ms["commission"]:  # 仅毛额口径：平台毛额 − 银行到账
+            cats[self.tr("platform_gap")] = ms["commission"]
         self.t_cat.setRowCount(0)
         for k, v in cats.items():
             i = self.t_cat.rowCount()
@@ -572,6 +594,10 @@ class SummaryTab(QWidget):
 
     def on_basis(self):
         self.db.set_setting("payroll_basis", self.basis.currentData())
+        self.reload()
+
+    def on_rbasis(self):
+        self.db.set_setting("report_basis", self.rbasis.currentData())
         self.reload()
 
     def _ask_path(self, default):
@@ -646,12 +672,17 @@ class MainWindow(QMainWindow):
         self.pay = PayrollTab(self.db, t)
         self.sumt = SummaryTab(self.db, t)
         self.year = YearTab(self.db, t)
+        self.funds = FundsTab(self.db, t)
+        self.profit = ProfitTab(self.db, t)
         tabs.addTab(self.rev, t("tab_revenue"))
         tabs.addTab(self.exp, t("tab_expense"))
         tabs.addTab(self.pay, t("tab_payroll"))
         tabs.addTab(self.sumt, t("tab_summary"))
         tabs.addTab(self.year, t("tab_year"))
-        tabs.currentChanged.connect(lambda _i: (self.sumt.reload(), self.year.reload(), self.exp.refresh_categories()))
+        tabs.addTab(self.profit, t("tab_profit"))
+        tabs.addTab(self.funds, t("tab_funds"))
+        tabs.currentChanged.connect(lambda _i: (self.sumt.reload(), self.year.reload(), self.exp.refresh_categories(),
+                                                self.profit.reload(), self.funds.refresh()))
         self.rev.changed.connect(self.sumt.reload)
         self.exp.changed.connect(self.sumt.reload)
         self.setCentralWidget(tabs)

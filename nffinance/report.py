@@ -2,6 +2,8 @@ import os
 from datetime import datetime, date as _date
 from xml.sax.saxutils import escape as _esc
 
+from . import analysis as A
+
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
@@ -230,32 +232,134 @@ def build_monthly(path, db, year, month, tr, include_expense_detail=True):
         story.append(t)
     else:
         story.append(Paragraph(tr("no_data"), st["cell"]))
+    if db.get_setting("report_basis", "cash") == "cash":
+        story.append(Paragraph(tr("daily_ref_note"), st["cell"]))
 
     if include_expense_detail:  # 不含明细时，只在汇总里显示「按类别的支出」
         story.append(Paragraph(tr("expense_list"), st["h"]))
         story.append(_exp_table(exps, st, tr, width))
-    prow = P.month_rows(db, year, month)
-    basis = db.get_setting("payroll_basis", "payable")
+    ms = A.month_summary(db, year, month)
+    prow, basis, pay_total = ms["prow"], ms["basis"], ms["pay_total"]
     cats = _cat_totals(exps)
-    pay_total = P.payroll_expense(prow, basis)
     if prow:
         story.append(Paragraph(tr("payroll_expense"), st["h"]))
         story.append(_payroll_table(prow, tr, st, width))
+    if ms["gap"]:
+        _platform_table(story, st, tr, ms["gap"], width)
     if pay_total:
         cats[payroll_label(tr, basis)] = pay_total
+    if ms["commission"]:
+        cats[tr("platform_gap")] = ms["commission"]
     story.append(Paragraph(tr("summary"), st["h"]))
+    if ms["mode"] == "cash":
+        story.append(Paragraph(tr("cash_note"), st["cell"]))
+        if ms["missing"]:
+            story.append(Paragraph(tr("missing_note", c=", ".join(tr(c) for c in ms["missing"])), st["cell"]))
     regular = sum(e["amount"] for e in exps)
-    overview = [(tr("total_income"), sum(_sum_channels(rows).values())),
-                (tr("total_expenses"), regular + pay_total),
+    overview = [(tr("total_income"), ms["income"]),
+                (tr("total_expenses"), regular + pay_total + ms["commission"]),
                 ("   " + tr("ov_regular"), regular),
                 ("   " + tr("ov_payroll") + f" ({tr('basis_payable') if basis == 'payable' else tr('basis_paid')})", pay_total)]
+    if ms["commission"]:
+        overview.append(("   " + tr("platform_gap"), ms["commission"]))
     if prow:
         overview += [(tr("payroll_expense") + " · " + tr("sum_payable"), sum(r["total"] for _w, r in prow)),
                      (tr("payroll_expense") + " · " + tr("sum_paid"), sum(r["paid"] for _w, r in prow)),
                      (tr("payroll_expense") + " · " + tr("sum_cum"), sum(r["cum"] for _w, r in prow))]
-    _summary_blocks(story, st, tr, _sum_channels(rows), cats, width, overview)
+    _summary_blocks(story, st, tr, ms["channels"], cats, width, overview)
+    _profit_blocks(story, st, tr, db, year, month, width)
+    _funds_blocks(story, st, tr, db, year, month, width)   # 最后：店内盈亏与资金结余
     foot = _footer(tr)
     doc.build(story, onFirstPage=foot, onLaterPages=foot)
+
+
+def _pct(x):
+    return f"{x * 100:.1f} %".replace(".", ",")
+
+
+def _platform_table(story, st, tr, gap, width, ref=False):
+    items = [Paragraph(tr("gap_ref") if ref else tr("platform_gap"), st["h"])]
+    data = [[tr("channel"), tr("gap_gross"), tr("gap_payout"), tr("gap_diff")]]
+    for c, v in gap.items():
+        data.append([tr(c), fmt_eur(v["gross"]), fmt_eur(v["payout"]), fmt_eur(v["gap"])])
+    data.append([tr("total"), fmt_eur(sum(v["gross"] for v in gap.values())), fmt_eur(sum(v["payout"] for v in gap.values())),
+                 fmt_eur(sum(v["gap"] for v in gap.values()))])
+    items.append(_table(data, [width * 0.25] + [width * 0.25] * 3, num_cols=(1, 2, 3)))
+    items.append(Paragraph(tr("gap_note_cash") if ref else tr("gap_note"), st["cell"]))
+    story.append(KeepTogether(items))
+
+
+def _profit_blocks(story, st, tr, db, y, m, width):
+    try:
+        target = float(db.get_setting("target_margin", "10")) / 100
+    except ValueError:
+        target = 0.10
+    p = A.profit(db, y, m, target)
+    story.append(Paragraph(tr("profit_title"), st["h"]))
+    R = p["revenue"]
+    rows = [("pr_revenue_cash" if p["summary"]["mode"] == "cash" else "pr_revenue", R), ("pr_food", p["food"]), ("platform_gap", p["commission"]), ("pr_gross", p["gross_profit"]),
+            ("pr_labor", p["labor"]), ("pr_fixed", p["fixed"]), ("pr_other", p["other"])]
+    if p["adjust"]:
+        rows.append(("pr_adjust", -p["adjust"]))
+    rows += [("pr_total_cost", p["total_cost"]), ("pr_profit", p["profit"])]
+    data = [[tr("pr_item"), tr("amount"), tr("pr_pct"), tr("pr_per100")]]
+    for key, v in rows:
+        pct = _pct(v / R) if R > 0 else ""
+        per = fmt_eur(int(round(v * 10000 / R))) if R > 0 else ""
+        data.append([tr(key), fmt_eur(v), pct, per])
+    t = _table(data, [width * 0.46, width * 0.18, width * 0.16, width * 0.2], num_cols=(1, 2, 3), total_row=False)
+    story.append(t)
+    note = tr("pr_basis_note", b=tr("basis_payable") if p["summary"]["basis"] == "payable" else tr("basis_paid"))
+    if p["adjust"]:
+        note += "  " + tr("pr_adjust_note", a=fmt_eur(p["adjust"]), n=_esc(p["adjust_note"] or "-"))
+    story.append(Paragraph(note, st["cell"]))
+    if R <= 0:
+        story.append(Paragraph(tr("pr_no_revenue"), st["cell"]))
+        return
+    lines = [f"{tr('pr_prime')}: {fmt_eur(p['prime'])} ({_pct(p['ratio']['prime'])})"]
+    if p.get("break_even"):
+        lines.append(f"{tr('pr_be')}: {fmt_eur(int(p['break_even']))}")
+    if p["profit"] < 0:
+        lines.append(f"{tr('pr_up_be')}: {_pct(p['price_up_break_even'])}")
+    if p.get("price_up_target") is not None and p["profit"] < R * target:
+        lines.append(f"{tr('pr_up_target', t=_pct(target))}: {_pct(p['price_up_target'])}")
+    for ln in lines:
+        story.append(Paragraph(ln, st["cell"]))
+
+
+def _funds_blocks(story, st, tr, db, y, m, width):
+    f = A.funds(db, y, m)
+    s = f["summary"]
+    items = [Paragraph(tr("fd_title"), st["h"])]
+    basis_txt = tr("basis_payable") if s["basis"] == "payable" else tr("basis_paid")
+    head = [[tr("fd_pnl") + f" ({basis_txt})", fmt_eur(s["profit"])]]
+    timing = s["timing"]
+    if timing:
+        head.append([tr("fd_timing"), fmt_eur(timing)])
+    if s["basis"] != "paid" or timing:
+        head.append([tr("fd_result_cb"), fmt_eur(f["result_cash_basis"])])
+    items.append(_table([[tr("fd_pnl_h"), tr("amount")]] + head, [width * 0.7, width * 0.3], num_cols=(1,), total_row=False))
+    if f["opening"] is None:
+        items.append(Paragraph(tr("fd_no_open"), st["cell"]))
+        story.append(KeepTogether(items))
+        return
+    o, c, u = f["opening"], f["calc"], f["used"]
+    ot = o["cash"] + o["bank"]
+    dep = f["deposits"]
+    src = tr("fd_mode_manual") if f["mode"] == "manual" else tr("fd_mode_software")
+    mark = lambda flag: " *" if flag else ""  # noqa: E731
+    data = [[tr("pr_item"), tr("cash"), tr("fd_bank"), tr("total")],
+            [tr("fd_open") + f" ({src})", fmt_eur(o["cash"]), fmt_eur(o["bank"]), fmt_eur(ot)],
+            [tr("fd_result_cb"), "", "", fmt_eur(f["result_cash_basis"])],
+            [tr("fd_deposit"), fmt_eur(-dep), fmt_eur(dep), fmt_eur(0)],
+            [tr("fd_close_calc"), fmt_eur(c["cash"]), fmt_eur(c["bank"]), fmt_eur(c["total"])],
+            [tr("fd_close_used"), fmt_eur(u["cash"]) + mark(u["cash_manual"]), fmt_eur(u["bank"]) + mark(u["bank_manual"]), fmt_eur(u["total"])],
+            [tr("fd_gap"), "", "", fmt_eur(f["model_gap"])],
+            [tr("fd_change"), "", "", fmt_eur(f["change"])]]
+    items.append(Spacer(1, 6))
+    items.append(_table(data, [width * 0.43, width * 0.19, width * 0.19, width * 0.19], num_cols=(1, 2, 3), total_row=False))
+    items.append(Paragraph(tr("fd_note"), st["cell"]))
+    story.append(KeepTogether(items))
 
 
 def build_yearly(path, db, year, tr):

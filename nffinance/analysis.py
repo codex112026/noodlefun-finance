@@ -51,12 +51,13 @@ def month_summary(db, y, m) -> dict:
     if mode == "cash":
         ch = {}
         for c in CHANNELS:
-            if c == "cash":
-                ch[c] = gross[c]
+            if c == "cash" or c in PLATFORMS:
+                ch[c] = gross[c]                      # 现金、外卖平台：录入的营业额（平台抽成另列为支出）
             else:
-                ch[c] = pay_in.get(c, 0)
+                ch[c] = pay_in.get(c, 0)              # 刷卡：银行结算实际到账（已扣手续费）
                 if c not in pay_in and gross[c]:
                     missing.append(c)
+        missing += [c for c in PLATFORMS if gross[c] and c not in pay_in]
     else:
         ch = dict(gross)
     income = sum(ch.values())
@@ -70,13 +71,14 @@ def month_summary(db, y, m) -> dict:
     pay_total = P.payroll_expense(prow, basis)
     pay_paid = P.payroll_expense(prow, "paid")
     gap = platform_gap(db, y, m, gross)                      # 毛额 vs 到账（现金流口径下仅供参考）
-    commission = sum(v["gap"] for v in gap.values()) if mode == "gross" else 0
+    commission = sum(v["gap"] for v in gap.values())         # 平台抽成 = 平台营业额（录入）− 到账（按销售所属月份）
     regular = sum(e["amount"] for e in exps)
     total_exp = regular + pay_total + commission
     return {"mode": mode, "gross_channels": gross, "gross_income": sum(gross.values()), "missing": missing,
             "channels": ch, "income": income, "received_channels": recv, "income_received": income_received, "exps": exps, "cats": cat_totals(exps), "regular": regular,
             "basis": basis, "prow": prow, "pay_total": pay_total, "pay_paid": pay_paid,
             "pay_cash": sum(r["cash"] for _w, r in prow), "gap": gap, "commission": commission,
+            "timing": (income_received - (income - commission)) if mode == "cash" else 0,
             "total_expenses": total_exp, "profit": income - total_exp}
 
 
@@ -107,7 +109,8 @@ def funds(db, y, m, _depth=0) -> dict:
             if pf["used"] is not None:
                 opening = {"cash": pf["used"]["cash"], "bank": pf["used"]["bank"]}
     # 资金口径：本月银行 / 现金里实际收到的钱（含上月销售本月才到账的）− 实际付出
-    result = s["income_received"] - s["regular"] - s["commission"] - s["pay_paid"]
+    # （现金流口径下 income_received 已是到账金额，平台抽成不能再扣一次）
+    result = s["income_received"] - s["regular"] - (s["commission"] if s["mode"] == "gross" else 0) - s["pay_paid"]
     deposits = db.cash_moves_total(y, m) + (rec["deposit_adj"] if rec else 0)
     out = {"mode": mode, "summary": s, "result_cash_basis": result, "deposits": deposits,
            "opening": opening, "calc": None, "used": None, "model_gap": None, "bank_gap": None,

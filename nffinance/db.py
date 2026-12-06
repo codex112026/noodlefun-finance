@@ -89,6 +89,26 @@ class Database:
                 descr TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS bank_rules(key TEXT PRIMARY KEY, target TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS platform_payouts(      -- 外卖平台实际到账（来自银行流水，不计入营业额）
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                date TEXT NOT NULL, channel TEXT NOT NULL, amount INTEGER NOT NULL, note TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS cash_moves(            -- 现金存入银行（Eigenerlag），不计入营业额
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                date TEXT NOT NULL, amount INTEGER NOT NULL, note TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS month_funds(           -- 每月资金设置（期初来源、手动期初、手动期末）
+                month TEXT PRIMARY KEY,                       -- YYYY-MM
+                mode TEXT NOT NULL DEFAULT 'software',        -- software=按软件记录 / manual=手动输入
+                open_cash INTEGER, open_bank INTEGER,
+                close_cash INTEGER, close_bank INTEGER,       -- 手动盘点 / 银行实际余额（可空）
+                deposit_adj INTEGER NOT NULL DEFAULT 0,       -- 其他现金<->银行调整（存入为正）
+                adjust INTEGER NOT NULL DEFAULT 0,            -- 利润分析：扣除的补缴/一次性费用
+                adjust_note TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS category_groups(       -- 支出类别 -> 成本分组
+                category TEXT PRIMARY KEY, grp TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS overtime(
                 worker_id INTEGER NOT NULL,
                 ym TEXT NOT NULL,                        -- 'YYYY-MM'
@@ -103,6 +123,8 @@ class Database:
             self.conn.execute("ALTER TABLE workers ADD COLUMN ot_mult REAL NOT NULL DEFAULT 1.5")
         if "active" not in cols:
             self.conn.execute("ALTER TABLE workers ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+        if "period" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(platform_payouts)")}:
+            self.conn.execute("ALTER TABLE platform_payouts ADD COLUMN period TEXT")   # 销售归属月份 YYYY-MM（空 = 按到账月）
         pcols = {r["name"] for r in self.conn.execute("PRAGMA table_info(payroll_months)")}
         if "manual_amount" not in pcols:
             self.conn.execute("ALTER TABLE payroll_months ADD COLUMN manual_amount INTEGER NOT NULL DEFAULT 0")
@@ -374,6 +396,54 @@ class Database:
         self.conn.execute("INSERT OR IGNORE INTO bank_imports(hash,batch,kind,ref,date,amount,descr) VALUES(?,?,?,?,?,?,?)",
                           [h, batch, kind, str(ref), d, int(amount), descr[:300]])
 
+    # ---- 平台到账 / 现金存入 ----
+    def add_platform_payout(self, d, channel, cents, note="", period=None):
+        cur = self.conn.execute("INSERT INTO platform_payouts(date,channel,amount,note,period) VALUES(?,?,?,?,?)",
+                                [d, channel, int(cents), note[:200], period])
+        return cur.lastrowid
+
+    def platform_payout_totals(self, y: int, m: int, by: str = "period") -> dict:
+        """银行实际到账合计。by='period'：按销售归属月份（真实营业额现金流）；by='date'：按银行到账日期（资金余额）。"""
+        if by == "date":
+            s, e = month_range(y, m)
+            rows = self.conn.execute(
+                "SELECT channel, SUM(amount) t FROM platform_payouts WHERE date>=? AND date<? GROUP BY channel", [s, e])
+        else:
+            rows = self.conn.execute(
+                "SELECT channel, SUM(amount) t FROM platform_payouts WHERE COALESCE(period, substr(date,1,7))=? GROUP BY channel",
+                [f"{y}-{m:02d}"])
+        return {r["channel"]: r["t"] for r in rows}
+
+    def add_cash_move(self, d, cents, note=""):
+        cur = self.conn.execute("INSERT INTO cash_moves(date,amount,note) VALUES(?,?,?)", [d, int(cents), note[:200]])
+        return cur.lastrowid
+
+    def cash_moves_total(self, y: int, m: int) -> int:
+        s, e = month_range(y, m)
+        return self.conn.execute("SELECT COALESCE(SUM(amount),0) t FROM cash_moves WHERE date>=? AND date<?", [s, e]).fetchone()["t"]
+
+    # ---- 每月资金设置 ----
+    def get_funds(self, key: str):
+        return self.conn.execute("SELECT * FROM month_funds WHERE month=?", [key]).fetchone()
+
+    def save_funds(self, key: str, **kw):
+        """kw 里给什么就更新什么（值可为 None = 清空）。"""
+        if self.get_funds(key) is None:
+            self.conn.execute("INSERT INTO month_funds(month) VALUES(?)", [key])
+        for k, v in kw.items():
+            if k not in ("mode", "open_cash", "open_bank", "close_cash", "close_bank", "deposit_adj", "adjust", "adjust_note"):
+                raise KeyError(k)
+            self.conn.execute(f"UPDATE month_funds SET {k}=? WHERE month=?", [v, key])
+        self.conn.commit()
+
+    # ---- 类别分组 ----
+    def category_groups(self) -> dict:
+        return {r["category"]: r["grp"] for r in self.conn.execute("SELECT * FROM category_groups")}
+
+    def set_category_group(self, category: str, grp: str):
+        self.conn.execute("INSERT INTO category_groups(category,grp) VALUES(?,?) ON CONFLICT(category) DO UPDATE SET grp=excluded.grp", [category, grp])
+        self.conn.commit()
+
     def get_rule(self, key: str):
         r = self.conn.execute("SELECT target FROM bank_rules WHERE key=?", [key]).fetchone()
         return r["target"] if r else None
@@ -394,6 +464,12 @@ class Database:
             if r["kind"] == "expense":
                 self.conn.execute("DELETE FROM expenses WHERE id=?", [int(r["ref"])])
                 n_exp += 1
+            elif r["kind"] == "platform":
+                self.conn.execute("DELETE FROM platform_payouts WHERE id=?", [int(r["ref"])])
+                n_rev += 1
+            elif r["kind"] == "deposit":
+                self.conn.execute("DELETE FROM cash_moves WHERE id=?", [int(r["ref"])])
+                n_rev += 1
             else:
                 self.add_revenue_amount(r["date"], r["ref"], -r["amount"])
                 n_rev += 1
