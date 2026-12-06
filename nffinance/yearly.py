@@ -18,8 +18,8 @@ def year_overview(db, y: int, basis: str) -> dict:
         bal = income - expense
         cum += bal
         months.append({"m": m, "income": income, "expense": expense, "payroll": pay, "balance": bal, "cum": cum})
-        for c in CHANNELS:
-            channels[c] += s["channels"][c]
+        for c, v in s["channels"].items():
+            channels[c] = channels.get(c, 0) + v
         for k, v in s["cats"].items():
             cats[k] = cats.get(k, 0) + v
     tot = {k: sum(x[k] for x in months) for k in ("income", "expense", "payroll", "balance")}

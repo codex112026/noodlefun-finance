@@ -68,8 +68,8 @@ class BankImportDialog(QDialog):
             f.addWidget(b)
 
         self.set_channel = QComboBox()
-        for ch in CHANNELS:
-            self.set_channel.addItem(t(ch), ch)
+        for ch in B.INCOME_TYPES:
+            self.set_channel.addItem(t("inc_" + ch), ch)
         self.btn_set_channel = QPushButton(t("bank_apply_income"))
         self.set_cat = QComboBox()
         self.set_cat.setEditable(True)
@@ -206,10 +206,6 @@ class BankImportDialog(QDialog):
         self.txns, self._skipped = B.build_txns(self.rows, self.header_row.value() - 1, m["date"], m["amount"],
                                           m["credit"], m["desc"], m["reverse"])
         # 刷卡结算：按银行说明里的 /B /D /U 自动生成手续费支出行，插在对应入账行之后
-        # 现金流口径（默认）：到账金额已扣手续费，不再单独生成手续费；毛额口径才生成
-        extra = B.card_fee_txns(self.txns) if self.db.get_setting("report_basis", "cash") == "gross" else []
-        for idx, ftx in sorted(extra, key=lambda x: x[0], reverse=True):
-            self.txns.insert(idx + 1, ftx)
         done = self.db.imported_hashes()
         for tx in self.txns:
             tx.done = tx.key in done
@@ -230,8 +226,8 @@ class BankImportDialog(QDialog):
             chk = QTableWidgetItem()
             chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
             internal = B.is_internal(tx.desc)
-            ik = B.income_kind(tx.desc)[0] if tx.cents > 0 else None
-            on = (not tx.done) and not internal and not tx.off and (tx.cents < 0 or ik in ("platform", "deposit"))
+            # 收入默认不勾选：由你自己挑选哪些入账是收入（GP / 平台到账 / 其他收入）
+            on = (not tx.done) and not internal and not tx.off and tx.cents < 0
             chk.setCheckState(Qt.Checked if on else Qt.Unchecked)
             if tx.done or tx.cents == 0:
                 chk.setFlags(Qt.ItemIsEnabled)
@@ -246,21 +242,18 @@ class BankImportDialog(QDialog):
             self.table.setItem(r, 3, desc)
             self.table.setItem(r, 4, QTableWidgetItem(t("bank_income") if tx.cents > 0 else t("bank_expense")))
             status = t("bank_done_row") if tx.done else (
-                t("bank_auto_fee") if tx.auto
-                else (t("bank_internal") if internal else
-                      (t("bank_platform") + " → " + B.payout_period(tx.desc, tx.date, B.income_kind(tx.desc)[1])
-                       if ik == "platform" else t("bank_deposit") if ik == "deposit" else t("bank_new"))))
+                t("bank_internal") if internal else (t("bank_choose_income") if tx.cents > 0 else t("bank_new")))
             self.table.setItem(r, 6, QTableWidgetItem(status))
             if tx.cents > 0:
                 combo = QComboBox()
-                for ch in CHANNELS:
-                    combo.addItem(t(ch), ch)
-                combo.setCurrentIndex(CHANNELS.index(B.guess_channel(tx.desc)))
+                for ch in B.INCOME_TYPES:
+                    combo.addItem(t("inc_" + ch), ch)
+                combo.setCurrentIndex(B.INCOME_TYPES.index(B.income_type(tx.desc)))
             else:
                 combo = QComboBox()
                 combo.setEditable(True)
                 combo.addItems(cats)
-                combo.setEditText(self.db.get_rule(B.rule_key(tx.desc)) or (B.CARD_FEE_CATEGORY if tx.auto else ""))
+                combo.setEditText(self.db.get_rule(B.rule_key(tx.desc)) or "")
             combo.setEnabled(not tx.done and tx.cents != 0)
             self.table.setCellWidget(r, 5, combo)
             if tx.done:
@@ -331,25 +324,22 @@ class BankImportDialog(QDialog):
             if tx.cents < 0:
                 cat = w.currentText().strip() or self.tr("uncategorized")
                 self.db.add_category(cat)
-                eid = self.db.add_expense(d, cat, -tx.cents, tx.desc[:200])
+                eid = self.db.add_expense(d, cat, -tx.cents, tx.desc[:200], method="bank")
                 self.db.record_import(tx.key, batch, "expense", eid, d, tx.cents, tx.desc)
                 self.db.set_rule(B.rule_key(tx.desc), cat)
                 ne += 1
             else:
                 ch = w.currentData()
-                kind, guessed = B.income_kind(tx.desc)
-                if kind == "platform" or ch in ("lieferando", "foodora", "wolt"):
-                    # 刷卡结算 / 平台打款：记为实际到账（现金流收入），不加进手工录入的营业额
-                    pch = guessed if kind == "platform" and ch == B.guess_channel(tx.desc) else ch
-                    pid = self.db.add_platform_payout(d, pch, tx.cents, tx.desc, B.payout_period(tx.desc, tx.date, pch))
-                    self.db.record_import(tx.key, batch, "platform", pid, d, tx.cents, tx.desc)
-                elif kind == "deposit" and ch == B.guess_channel(tx.desc):  # 现金存入银行：记入资金页，不是收入
+                if ch == "deposit":                          # 现金存入银行：记入资金页，不是收入
                     cid = self.db.add_cash_move(d, tx.cents, tx.desc)
                     self.db.record_import(tx.key, batch, "deposit", cid, d, tx.cents, tx.desc)
-                else:
-                    self.db.add_revenue_amount(d, ch, tx.cents)
-                    self.db.record_import(tx.key, batch, "revenue", ch, d, tx.cents, tx.desc)
+                else:                                        # 收入：记为银行到账，并记下对应的销售期间
+                    st, en = B.income_period_for(self.db.income_period_ends(ch), ch, tx.date, tx.desc)
+                    pid = self.db.add_platform_payout(d, ch, tx.cents, tx.desc, None,
+                                                      st.isoformat() if st else None, en.isoformat() if en else None)
+                    self.db.record_import(tx.key, batch, "platform", pid, d, tx.cents, tx.desc)
                 ni += 1
+        self.db.match_statements()          # 平台账单 ↔ 银行入账：匹配到的取银行入账日为到账日
         self.db.set_setting(self._map_key(), json.dumps(self.mapping()))
         self.db.conn.commit()
         self.refresh_categories()

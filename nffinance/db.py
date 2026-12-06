@@ -93,6 +93,18 @@ class Database:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 date TEXT NOT NULL, channel TEXT NOT NULL, amount INTEGER NOT NULL, note TEXT NOT NULL DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS platform_statements(   -- 平台账单（PDF）：账单上的到账和抽成为准
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                platform TEXT NOT NULL, doc_key TEXT NOT NULL UNIQUE, doc_no TEXT NOT NULL DEFAULT '',
+                inv_date TEXT, p_start TEXT, p_end TEXT,
+                sales INTEGER NOT NULL DEFAULT 0,             -- 账单销售额
+                fees INTEGER NOT NULL DEFAULT 0,              -- 抽成（含增值税）
+                vat INTEGER NOT NULL DEFAULT 0,               -- 其中增值税
+                payout INTEGER NOT NULL DEFAULT 0,            -- 实际到账（没有打款 = 0，余额结转）
+                arrival_date TEXT, arrival_src TEXT,          -- 到账日期（bank 匹配银行流水 / auto 无打款按账单日 / manual 手动）
+                bank_income_id INTEGER,
+                file_name TEXT NOT NULL DEFAULT '', vat_estimated INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS cash_moves(            -- 现金存入银行（Eigenerlag），不计入营业额
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 date TEXT NOT NULL, amount INTEGER NOT NULL, note TEXT NOT NULL DEFAULT ''
@@ -123,8 +135,24 @@ class Database:
             self.conn.execute("ALTER TABLE workers ADD COLUMN ot_mult REAL NOT NULL DEFAULT 1.5")
         if "active" not in cols:
             self.conn.execute("ALTER TABLE workers ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
-        if "period" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(platform_payouts)")}:
-            self.conn.execute("ALTER TABLE platform_payouts ADD COLUMN period TEXT")   # 销售归属月份 YYYY-MM（空 = 按到账月）
+        if "method" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(expenses)")}:
+            # 付款方式：cash 现金 / bank 银行。银行导入的支出 = bank，其余（手动录入的）先按 cash，可在支出页修改
+            self.conn.execute("ALTER TABLE expenses ADD COLUMN method TEXT")
+            self.conn.execute("UPDATE expenses SET method='bank' WHERE id IN "
+                              "(SELECT CAST(ref AS INTEGER) FROM bank_imports WHERE kind='expense')")
+            self.conn.execute("UPDATE expenses SET method='cash' WHERE method IS NULL")
+        if "counted_at" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(month_funds)")}:
+            self.conn.execute("ALTER TABLE month_funds ADD COLUMN counted_at TEXT")   # 真实余额的记录日期
+        if self.get_setting("preset_cats_v1", "") != "1":   # 预设支出类型：GP / Wolt / Foodora / Lieferando（可在支出页自己选）
+            for n in ("GP", "Wolt", "Foodora", "Lieferando"):
+                self.add_category(n)
+            self.set_setting("preset_cats_v1", "1")
+        have = {r["name"] for r in self.conn.execute("PRAGMA table_info(platform_payouts)")}
+        if "matched_stmt" not in have:
+            self.conn.execute("ALTER TABLE platform_payouts ADD COLUMN matched_stmt INTEGER")   # 已被平台账单接管（不重复计入）
+        for col in ("period", "period_start", "period_end"):   # period_start/end：这笔到账对应的销售期间
+            if col not in have:
+                self.conn.execute(f"ALTER TABLE platform_payouts ADD COLUMN {col} TEXT")
         pcols = {r["name"] for r in self.conn.execute("PRAGMA table_info(payroll_months)")}
         if "manual_amount" not in pcols:
             self.conn.execute("ALTER TABLE payroll_months ADD COLUMN manual_amount INTEGER NOT NULL DEFAULT 0")
@@ -191,18 +219,21 @@ class Database:
         self.conn.execute("DELETE FROM categories WHERE name=?", [name])
         self.conn.commit()
 
-    def add_expense(self, d: str, category: str, cents: int, note: str = ""):
+    def add_expense(self, d: str, category: str, cents: int, note: str = "", method: str = "cash"):
         cur = self.conn.execute(
-            "INSERT INTO expenses(date,category,amount,note) VALUES(?,?,?,?)", [d, category, int(cents), note]
+            "INSERT INTO expenses(date,category,amount,note,method) VALUES(?,?,?,?,?)",
+            [d, category, int(cents), note, "bank" if method == "bank" else "cash"]
         )
         self.conn.commit()
         return cur.lastrowid
 
-    def update_expense(self, exp_id: int, d: str, category: str, cents: int, note: str = ""):
+    def update_expense(self, exp_id: int, d: str, category: str, cents: int, note: str = "", method=None):
         self.conn.execute(
             "UPDATE expenses SET date=?, category=?, amount=?, note=? WHERE id=?",
             [d, category, int(cents), note, exp_id],
         )
+        if method in ("cash", "bank"):
+            self.conn.execute("UPDATE expenses SET method=? WHERE id=?", [method, exp_id])
         self.conn.commit()
 
     def delete_expense(self, exp_id: int):
@@ -228,6 +259,8 @@ class Database:
         """批量删除（一次事务）。返回删除条数。"""
         ids = [int(i) for i in ids]
         self.conn.executemany("DELETE FROM expenses WHERE id=?", [(i,) for i in ids])
+        # 单独撤销：来自银行导入的记录同时去掉「已导入」标记，之后可以再次导入
+        self.conn.executemany("DELETE FROM bank_imports WHERE kind='expense' AND CAST(ref AS INTEGER)=?", [(i,) for i in ids])
         self.conn.commit()
         return len(ids)
 
@@ -397,10 +430,104 @@ class Database:
                           [h, batch, kind, str(ref), d, int(amount), descr[:300]])
 
     # ---- 平台到账 / 现金存入 ----
-    def add_platform_payout(self, d, channel, cents, note="", period=None):
-        cur = self.conn.execute("INSERT INTO platform_payouts(date,channel,amount,note,period) VALUES(?,?,?,?,?)",
-                                [d, channel, int(cents), note[:200], period])
+    def add_platform_payout(self, d, channel, cents, note="", period=None, start=None, end=None):
+        """银行收入（GP / Wolt / Foodora / Lieferando / 其他）。start/end = 这笔到账对应的销售期间（ISO 日期）。"""
+        cur = self.conn.execute(
+            "INSERT INTO platform_payouts(date,channel,amount,note,period,period_start,period_end) VALUES(?,?,?,?,?,?,?)",
+            [d, channel, int(cents), note[:200], period, start, end])
         return cur.lastrowid
+
+    def bank_incomes_in_month(self, y: int, m: int):
+        s, e = month_range(y, m)
+        return self.conn.execute("SELECT * FROM platform_payouts WHERE date>=? AND date<? ORDER BY date, id", [s, e]).fetchall()
+
+    # ---- 平台账单（PDF）----
+    def add_statement(self, r: dict, file_name: str = ""):
+        """新增一张账单；已存在（同平台同期间同金额）返回 None。"""
+        cur = self.conn.execute(
+            "INSERT OR IGNORE INTO platform_statements(platform,doc_key,doc_no,inv_date,p_start,p_end,sales,fees,vat,payout,file_name,vat_estimated)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            [r["platform"], r["key"], r.get("doc_no", ""), r["inv_date"], r["start"], r["end"], r["sales"], r["fees"], r["vat"],
+             r["payout"], file_name[:200], 1 if r.get("vat_estimated") else 0])
+        return cur.lastrowid if cur.rowcount else None
+
+    def statements(self):
+        return self.conn.execute("SELECT * FROM platform_statements ORDER BY p_start, platform, id").fetchall()
+
+    def statements_arriving_in_month(self, y: int, m: int):
+        s, e = month_range(y, m)
+        return self.conn.execute("SELECT * FROM platform_statements WHERE arrival_date>=? AND arrival_date<?", [s, e]).fetchall()
+
+    def statements_pending(self):
+        return self.conn.execute("SELECT * FROM platform_statements WHERE arrival_date IS NULL").fetchall()
+
+    def delete_statements(self, ids):
+        ids = [int(i) for i in ids]
+        self.conn.executemany("UPDATE platform_payouts SET matched_stmt=NULL WHERE matched_stmt=?", [(i,) for i in ids])
+        self.conn.executemany("DELETE FROM platform_statements WHERE id=?", [(i,) for i in ids])
+        self.conn.commit()
+        return len(ids)
+
+    def set_statement_arrival(self, sid: int, d_iso):
+        """手动设置到账日期（d_iso=None 清除，回到待匹配）。手动设置会解除和银行流水的匹配。"""
+        self.conn.execute("UPDATE platform_payouts SET matched_stmt=NULL WHERE matched_stmt=?", [sid])
+        self.conn.execute("UPDATE platform_statements SET arrival_date=?, arrival_src=?, bank_income_id=NULL WHERE id=?",
+                          [d_iso, "manual" if d_iso else None, sid])
+        if not d_iso:
+            self.match_statements()
+        self.conn.commit()
+
+    def match_statements(self) -> int:
+        """账单 ↔ 银行流水：账单打款金额 = 银行收入里同平台同金额的一笔（账单日后 25 天内）→ 到账日期取银行入账日。
+        没有打款的账单（余额结转）按账单日记。手动设置过日期的不动。返回新匹配的数量。"""
+        from datetime import date as _d, timedelta as _td
+        n = 0
+        for st in self.conn.execute("SELECT * FROM platform_statements WHERE arrival_src IS NULL OR arrival_src='auto'").fetchall():
+            if st["payout"] <= 0:
+                self.conn.execute("UPDATE platform_statements SET arrival_date=?, arrival_src='auto' WHERE id=?", [st["inv_date"], st["id"]])
+                continue
+            base = _d.fromisoformat(st["inv_date"])
+            row = self.conn.execute(
+                "SELECT id, date FROM platform_payouts WHERE channel=? AND amount=? AND matched_stmt IS NULL AND date>=? AND date<=? ORDER BY date LIMIT 1",
+                [st["platform"], st["payout"], (base - _td(days=3)).isoformat(), (base + _td(days=25)).isoformat()]).fetchone()
+            if row:
+                self.conn.execute("UPDATE platform_payouts SET matched_stmt=? WHERE id=?", [st["id"], row["id"]])
+                self.conn.execute("UPDATE platform_statements SET arrival_date=?, arrival_src='bank', bank_income_id=? WHERE id=?",
+                                  [row["date"], row["id"], st["id"]])
+                n += 1
+        self.conn.commit()
+        return n
+
+    def delete_bank_incomes(self, ids):
+        ids = [int(i) for i in ids]
+        self.conn.executemany("UPDATE platform_statements SET arrival_date=NULL, arrival_src=NULL, bank_income_id=NULL WHERE bank_income_id=?",
+                              [(i,) for i in ids])
+        self.conn.executemany("DELETE FROM platform_payouts WHERE id=?", [(i,) for i in ids])
+        self.conn.executemany("DELETE FROM bank_imports WHERE kind='platform' AND CAST(ref AS INTEGER)=?", [(i,) for i in ids])
+        self.conn.commit()
+        return len(ids)
+
+    def cash_moves_in_month(self, y: int, m: int):
+        s, e = month_range(y, m)
+        return self.conn.execute("SELECT * FROM cash_moves WHERE date>=? AND date<? ORDER BY date, id", [s, e]).fetchall()
+
+    def delete_cash_moves(self, ids):
+        ids = [int(i) for i in ids]
+        self.conn.executemany("DELETE FROM cash_moves WHERE id=?", [(i,) for i in ids])
+        self.conn.executemany("DELETE FROM bank_imports WHERE kind='deposit' AND CAST(ref AS INTEGER)=?", [(i,) for i in ids])
+        self.conn.commit()
+        return len(ids)
+
+    def revenue_channel_between(self, channel: str, d1: str, d2: str) -> int:
+        """d1～d2（含）已录入的某渠道营业额合计（分）。"""
+        if channel not in CHANNELS:
+            return 0
+        return self.conn.execute(f"SELECT COALESCE(SUM({channel}),0) t FROM revenue WHERE date>=? AND date<=?", [d1, d2]).fetchone()["t"]
+
+    def income_period_ends(self, channel: str) -> list:
+        from datetime import date as _d
+        return [_d.fromisoformat(r["period_end"]) for r in self.conn.execute(
+            "SELECT period_end FROM platform_payouts WHERE channel=? AND period_end IS NOT NULL", [channel])]
 
     def platform_payout_totals(self, y: int, m: int, by: str = "period") -> dict:
         """银行实际到账合计。by='period'：按销售归属月份（真实营业额现金流）；by='date'：按银行到账日期（资金余额）。"""
@@ -431,7 +558,7 @@ class Database:
         if self.get_funds(key) is None:
             self.conn.execute("INSERT INTO month_funds(month) VALUES(?)", [key])
         for k, v in kw.items():
-            if k not in ("mode", "open_cash", "open_bank", "close_cash", "close_bank", "deposit_adj", "adjust", "adjust_note"):
+            if k not in ("mode", "open_cash", "open_bank", "close_cash", "close_bank", "deposit_adj", "adjust", "adjust_note", "counted_at"):
                 raise KeyError(k)
             self.conn.execute(f"UPDATE month_funds SET {k}=? WHERE month=?", [v, key])
         self.conn.commit()
@@ -465,6 +592,7 @@ class Database:
                 self.conn.execute("DELETE FROM expenses WHERE id=?", [int(r["ref"])])
                 n_exp += 1
             elif r["kind"] == "platform":
+                self.conn.execute("UPDATE platform_statements SET arrival_date=NULL, arrival_src=NULL, bank_income_id=NULL WHERE bank_income_id=?", [int(r["ref"])])
                 self.conn.execute("DELETE FROM platform_payouts WHERE id=?", [int(r["ref"])])
                 n_rev += 1
             elif r["kind"] == "deposit":

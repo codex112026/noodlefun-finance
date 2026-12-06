@@ -165,6 +165,26 @@ class CategoryDelegate(QStyledItemDelegate):
         model.setData(index, editor.currentText(), Qt.DisplayRole)
 
 
+class MethodDelegate(QStyledItemDelegate):
+    """付款方式（现金 / 银行）下拉。labels = [(code, 显示文字), ...]；单元格的 UserRole 存 code。"""
+
+    def __init__(self, labels, parent=None):
+        super().__init__(parent)
+        self.labels = labels
+
+    def createEditor(self, parent, option, index):
+        c = NavCombo(parent)
+        for code, lab in self.labels:
+            c.addItem(lab, code)
+        return c
+
+    def setEditorData(self, editor, index):
+        editor.setCurrentIndex(max(0, editor.findData(index.data(Qt.UserRole))))
+
+    def setModelData(self, editor, model, index):
+        _commit(model, index, editor.currentText(), editor.currentData())
+
+
 class MonthPicker(QDateEdit):
     def __init__(self):
         super().__init__(QDate.currentDate())

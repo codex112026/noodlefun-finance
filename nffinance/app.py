@@ -27,12 +27,15 @@ from pathlib import Path
 from .search import matches
 from . import analysis as _an
 from .funds_ui import FundsTab
+from .income_ui import IncomeTab
+from .statements_ui import StatementsTab
+from .globalsearch import search_all
 from .profit_ui import ProfitTab
 from .paths import configured_data_dir, default_data_dir, resource_path, save_data_dir
 from .version import __version__
 from .widgets import (
     CategoryDelegate, DateDelegate, MoneyDelegate, MoneyEdit, MonthPicker, NavCombo, NavDateEdit, cell, input_text,
-    iso, link_enter, make_table, parse_cents, qd, sort_cell,
+    MethodDelegate, iso, link_enter, make_table, parse_cents, qd, sort_cell,
 )
 
 
@@ -247,6 +250,11 @@ class ExpenseTab(QWidget):
         row.addWidget(self.btn_cat)
         form.addRow(t("category"), row)
         form.addRow(t("amount"), self.amount)
+        self.method = QComboBox()
+        self.method.addItem(t("pm_cash"), "cash")
+        self.method.addItem(t("pm_bank"), "bank")
+        self.method.setCurrentIndex(1 if db.get_setting("last_exp_method", "cash") == "bank" else 0)
+        form.addRow(t("pay_method"), self.method)
         form.addRow(t("note"), self.note)
         box = QGroupBox(t("tab_expense"))
         lay = QVBoxLayout(box)
@@ -264,7 +272,7 @@ class ExpenseTab(QWidget):
         self.search.setMinimumWidth(320)
         self.search_all = QCheckBox(t("search_all"))
         self._sort = (0, Qt.AscendingOrder)
-        self.table = make_table([t("date"), t("category"), t("note"), t("amount")], editable=True)
+        self.table = make_table([t("date"), t("category"), t("note"), t("amount"), t("pay_method")], editable=True)
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)  # Ctrl/Shift + 点击多选
         hdr = self.table.horizontalHeader()
         hdr.setSectionsClickable(True)
@@ -273,6 +281,7 @@ class ExpenseTab(QWidget):
         self.table.setItemDelegateForColumn(0, DateDelegate(self.table))
         self.table.setItemDelegateForColumn(1, CategoryDelegate(db, self.table))
         self.table.setItemDelegateForColumn(3, MoneyDelegate(self.table))
+        self.table.setItemDelegateForColumn(4, MethodDelegate([("cash", t("pm_cash")), ("bank", t("pm_bank"))], self.table))
         self.btn_del = QPushButton(t("remove"))
         self.lbl_total = QLabel()
         bar = QHBoxLayout()
@@ -400,7 +409,9 @@ class ExpenseTab(QWidget):
             return
         if self.amount.cents() <= 0:
             return
-        self.db.add_expense(iso(self.date.date()), self.cat.currentText(), self.amount.cents(), self.note.text())
+        self.db.add_expense(iso(self.date.date()), self.cat.currentText(), self.amount.cents(), self.note.text(),
+                            self.method.currentData())
+        self.db.set_setting("last_exp_method", self.method.currentData())
         self.amount.clear()
         self.note.clear()
         self.ensure_visible(self.date.date())
@@ -441,6 +452,9 @@ class ExpenseTab(QWidget):
             am = sort_cell(fmt_eur(r["amount"]), r["amount"], right=True)
             am.setData(Qt.UserRole, r["amount"])
             self.table.setItem(i, 3, am)
+            pm = sort_cell(self.tr("pm_bank") if (r["method"] or "cash") == "bank" else self.tr("pm_cash"), r["method"] or "cash")
+            pm.setData(Qt.UserRole, r["method"] or "cash")
+            self.table.setItem(i, 4, pm)
         self.apply_sort()
         self._loading = False
         self.lbl_total.setText(
@@ -468,7 +482,7 @@ class ExpenseTab(QWidget):
         if cents <= 0 or not cat:
             self.reload()
             return
-        self.db.update_expense(eid, d, cat, cents, note)
+        self.db.update_expense(eid, d, cat, cents, note, self.table.item(row, 4).data(Qt.UserRole))
         self.ensure_visible(QDate.fromString(d, "yyyy-MM-dd"))
         self.reload()
         self.changed.emit()
@@ -490,12 +504,10 @@ class SummaryTab(QWidget):
         self.basis.addItem(t("basis_payable"), "payable")
         self.basis.addItem(t("basis_paid"), "paid")
         self.basis.setCurrentIndex(0 if db.get_setting("payroll_basis", "payable") == "payable" else 1)
-        self.rbasis = QComboBox()
-        self.rbasis.addItem(t("basis_cash"), "cash")
-        self.rbasis.addItem(t("basis_gross"), "gross")
-        self.rbasis.setCurrentIndex(0 if db.get_setting("report_basis", "cash") == "cash" else 1)
         self.lbl_note = QLabel()
         self.lbl_note.setWordWrap(True)
+        self.t_split = make_table([t("sp_title"), t("fd_cash"), t("fd_bank"), t("total")])   # 现金结余 / 银行结余
+        self.t_split.setMaximumHeight(190)
         self.lbl_bal = QLabel()
         f = self.lbl_bal.font()
         f.setBold(True)
@@ -514,9 +526,6 @@ class SummaryTab(QWidget):
         bar.addSpacing(16)
         bar.addWidget(QLabel(t("basis_label")))
         bar.addWidget(self.basis)
-        bar.addSpacing(16)
-        bar.addWidget(QLabel(t("income_basis_label")))
-        bar.addWidget(self.rbasis)
         bar.addStretch()
         bar.addWidget(QLabel(t("daily_report_date")))
         bar.addWidget(self.day)
@@ -533,10 +542,10 @@ class SummaryTab(QWidget):
         main.addWidget(QLabel(t("pay_detail")))
         main.addWidget(self.t_pay)
         main.addWidget(self.lbl_note)
+        main.addWidget(self.t_split)
         main.addWidget(self.lbl_bal, 0, Qt.AlignRight)
 
         self.basis.currentIndexChanged.connect(self.on_basis)
-        self.rbasis.currentIndexChanged.connect(self.on_rbasis)
         self.month.dateChanged.connect(self.reload)
         self.btn_month.clicked.connect(self.export_month)
         self.btn_day.clicked.connect(self.export_day)
@@ -548,14 +557,14 @@ class SummaryTab(QWidget):
         exps = ms["exps"]
         tot = ms["channels"]
         income = ms["income"]
-        note = ""
-        if ms["mode"] == "cash":
-            note = self.tr("cash_note")
-            if ms["missing"]:
-                note += "\n" + self.tr("missing_note", c=", ".join(self.tr(c) for c in ms["missing"]))
+        note = self.tr("cash_note")
+        if ms["missing"]:
+            note += "\n" + self.tr("missing_note", c=", ".join(self.tr(c) for c in ms["missing"]))
+        if ms["stmt_pending"][0]:
+            note += "\n" + self.tr("st_pending_note", n=ms["stmt_pending"][0], a=fmt_eur(ms["stmt_pending"][1]))
         self.lbl_note.setText(note)
         self.t_ch.setRowCount(0)
-        for c in CHANNELS:
+        for c in [c for c, v in tot.items() if c != "other" or v]:
             i = self.t_ch.rowCount()
             self.t_ch.insertRow(i)
             self.t_ch.setItem(i, 0, cell(self.tr(c)))
@@ -570,8 +579,8 @@ class SummaryTab(QWidget):
         pay_total = P.payroll_expense(prow, basis)
         if pay_total:
             cats[report.payroll_label(self.tr, basis)] = pay_total
-        if ms["commission"]:  # 仅毛额口径：平台毛额 − 银行到账
-            cats[self.tr("platform_gap")] = ms["commission"]
+        for c, v in ms["fees"].items():  # 刷卡机手续费 / 平台抽成（录入 − 到账）逐项列入支出
+            cats[self.tr("fee_" + c)] = v
         self.t_cat.setRowCount(0)
         for k, v in cats.items():
             i = self.t_cat.rowCount()
@@ -583,6 +592,17 @@ class SummaryTab(QWidget):
         self.t_cat.setItem(i, 0, cell(self.tr("total_expenses"), bold=True))
         self.t_cat.setItem(i, 1, cell(fmt_eur(sum(cats.values())), right=True, bold=True))
         self.lbl_bal.setText(f"{self.tr('balance')}: {fmt_eur(income - sum(cats.values()))}")
+        fl = ms["flows"]
+        self.t_split.setRowCount(0)
+        for lab, key, bold in ((self.tr("fd_income"), "in", False), (self.tr("fd_expense"), "out", False),
+                               (self.tr("fd_deposit"), "transfer", False), (self.tr("sp_net"), "net", True)):
+            i = self.t_split.rowCount()
+            self.t_split.insertRow(i)
+            sign = -1 if key == "out" else 1
+            vals = (fl["cash"][key] * sign, fl["bank"][key] * sign)
+            self.t_split.setItem(i, 0, cell(lab, bold=bold))
+            for col, v in ((1, vals[0]), (2, vals[1]), (3, vals[0] + vals[1])):
+                self.t_split.setItem(i, col, cell(fmt_eur(v), right=True, bold=bold))
         self.t_pay.setRowCount(0)
         for w, r in prow:
             i = self.t_pay.rowCount()
@@ -594,10 +614,6 @@ class SummaryTab(QWidget):
 
     def on_basis(self):
         self.db.set_setting("payroll_basis", self.basis.currentData())
-        self.reload()
-
-    def on_rbasis(self):
-        self.db.set_setting("report_basis", self.rbasis.currentData())
         self.reload()
 
     def _ask_path(self, default):
@@ -649,6 +665,48 @@ class UpdateSignals(QObject):
     failed = Signal(str)
 
 
+class GlobalSearchDialog(QDialog):
+    """搜索全部记录（营业额 / 支出 / 银行收入 / 现金存入 / 工资 / 工时 / 资金记录）。双击一行跳到对应页面。"""
+
+    def __init__(self, db, tr, goto, parent=None):
+        super().__init__(parent)
+        self.db, self.tr, self.goto = db, tr, goto
+        self.setWindowTitle(tr("global_search"))
+        self.resize(900, 560)
+        self.edit = QLineEdit()
+        self.edit.setPlaceholderText(tr("gs_ph"))
+        self.edit.setClearButtonEnabled(True)
+        self.table = make_table([tr("gs_source"), tr("date"), tr("gs_text"), tr("amount")])
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.lbl = QLabel(tr("gs_hint"))
+        lay = QVBoxLayout(self)
+        lay.addWidget(self.edit)
+        lay.addWidget(self.table, 1)
+        lay.addWidget(self.lbl)
+        self.edit.textChanged.connect(self.run)
+        self.table.cellDoubleClicked.connect(self.jump)
+        self._rows = []
+        self.edit.setFocus()
+
+    def run(self, *_):
+        self._rows = search_all(self.db, self.tr, self.edit.text())
+        self.table.setRowCount(0)
+        for r in self._rows:
+            i = self.table.rowCount()
+            self.table.insertRow(i)
+            d = r["date"]
+            shown = _date.fromisoformat(d).strftime("%d.%m.%Y") if len(d) == 10 else d
+            self.table.setItem(i, 0, cell(r["label"]))
+            self.table.setItem(i, 1, cell(shown))
+            self.table.setItem(i, 2, cell(r["text"]))
+            self.table.setItem(i, 3, cell(fmt_eur(r["cents"]) if r["cents"] is not None else "", right=True))
+        self.lbl.setText(self.tr("gs_count", n=len(self._rows)) if self.edit.text().strip() else self.tr("gs_hint"))
+
+    def jump(self, row, _col):
+        if 0 <= row < len(self._rows):
+            self.goto(self._rows[row]["source"], self.edit.text())
+
+
 class MainWindow(QMainWindow):
     def __init__(self, db: Database):
         super().__init__()
@@ -667,15 +725,23 @@ class MainWindow(QMainWindow):
         t = self.tr
         self.setWindowTitle(f"{t('app_title')}  v{__version__}")
         tabs = QTabWidget()
+        self.tabs = tabs
         self.rev = RevenueTab(self.db, t)
         self.exp = ExpenseTab(self.db, t)
+        self.inc = IncomeTab(self.db, t)
+        self.stmt = StatementsTab(self.db, t)
         self.pay = PayrollTab(self.db, t)
         self.sumt = SummaryTab(self.db, t)
         self.year = YearTab(self.db, t)
         self.funds = FundsTab(self.db, t)
         self.profit = ProfitTab(self.db, t)
         tabs.addTab(self.rev, t("tab_revenue"))
-        tabs.addTab(self.exp, t("tab_expense"))
+        bank = QTabWidget()                      # 银行流水：支出 / 收入 两个子页
+        self.bank = bank
+        bank.addTab(self.exp, t("sub_expense"))
+        bank.addTab(self.inc, t("sub_income"))
+        tabs.addTab(bank, t("tab_bank"))
+        tabs.addTab(self.stmt, t("tab_statements"))
         tabs.addTab(self.pay, t("tab_payroll"))
         tabs.addTab(self.sumt, t("tab_summary"))
         tabs.addTab(self.year, t("tab_year"))
@@ -685,9 +751,29 @@ class MainWindow(QMainWindow):
                                                 self.profit.reload(), self.funds.refresh()))
         self.rev.changed.connect(self.sumt.reload)
         self.exp.changed.connect(self.sumt.reload)
+        self.inc.changed.connect(self.sumt.reload)
+        self.stmt.changed.connect(self.sumt.reload)
         self.setCentralWidget(tabs)
         self.build_menu()
         QTimer.singleShot(0, lambda: self.rev.date.setFocus(Qt.TabFocusReason))
+
+    def open_search(self):
+        dlg = GlobalSearchDialog(self.db, self.tr, self.goto_record, self)
+        dlg.show()
+        self._search_dlg = dlg   # 保持引用，非模态，可以边搜边切换页面
+
+    def goto_record(self, source, query):
+        """搜索结果双击：跳到对应页面（支出页会带上同样的搜索词）。"""
+        if source == "exp":
+            self.tabs.setCurrentWidget(self.bank)
+            self.bank.setCurrentWidget(self.exp)
+            self.exp.search_all.setChecked(True)
+            self.exp.search.setText(query)
+        elif source in ("inc", "cash"):
+            self.tabs.setCurrentWidget(self.bank)
+            self.bank.setCurrentWidget(self.inc)
+        else:
+            self.tabs.setCurrentWidget({"rev": self.rev, "pay": self.pay, "work": self.pay, "funds": self.funds}.get(source, self.rev))
 
     def build_menu(self):
         t = self.tr
@@ -698,6 +784,9 @@ class MainWindow(QMainWindow):
         m.addAction(a)
         m.addAction(QAction(t("open_data_dir"), self, triggered=lambda: QDesktopServices.openUrl(
             QUrl.fromLocalFile(str(self.db.path.parent)))))
+        sa = QAction(t("global_search"), self, triggered=self.open_search)
+        sa.setShortcut("Ctrl+F")
+        m.addAction(sa)
         m.addAction(QAction(t("bank_menu"), self, triggered=self.open_bank))
         m.addAction(QAction(t("mail_menu"), self, triggered=lambda: self.open_mail()))
         m.addAction(QAction(t("change_data_dir"), self, triggered=self.change_data_dir))
@@ -754,6 +843,8 @@ class MainWindow(QMainWindow):
         self.rev.on_date()
         self.exp.refresh_categories()
         self.exp.reload()
+        self.inc.reload()
+        self.stmt.reload()
         self.sumt.reload()
 
     def open_mail(self, ym=None):

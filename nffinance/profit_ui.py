@@ -121,7 +121,7 @@ class ProfitTab(QWidget):
         t = self.tr
         p = A.profit(self.db, y, m, self.target.value() / 100)
         R = p["revenue"]
-        rows = [("pr_revenue_cash" if p["summary"]["mode"] == "cash" else "pr_revenue", R), ("pr_food", p["food"]), ("platform_gap", p["commission"]), ("pr_gross", p["gross_profit"]),
+        rows = [("pr_revenue_cash", R), ("pr_food", p["food"]), ("platform_gap", p["commission"]), ("pr_gross", p["gross_profit"]),
                 ("pr_labor", p["labor"]), ("pr_fixed", p["fixed"]), ("pr_other", p["other"])]
         if p["adjust"]:
             rows.append(("pr_adjust", -p["adjust"]))

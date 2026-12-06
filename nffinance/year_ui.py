@@ -88,7 +88,7 @@ class YearTab(QWidget):
             self.table.setItem(i, 4, self._money(x["balance"], bold))
             self.table.setItem(i, 5, self._money(x.get("cum", x["balance"]), bold))
         self.t_ch.setRowCount(0)
-        for c in CHANNELS:
+        for c in [c for c, v in ov["channels"].items() if c != "other" or v]:
             i = self.t_ch.rowCount()
             self.t_ch.insertRow(i)
             self.t_ch.setItem(i, 0, cell(t(c)))

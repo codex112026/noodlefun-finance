@@ -1,9 +1,9 @@
 """月度汇总 / 资金结余 / 成本利润（纯计算，界面和 PDF 共用，便于核对）。
 
-约定：金额全部为整数分。
-- 营业额 = 手工录入的每日营业额（外卖平台保留毛额）。
-- 平台佣金及差额 = 平台毛额 − 银行流水里的实际到账（只统计本月有到账记录的平台）。
-- 资金口径的结果 = 营业额 − 支出 − 平台佣金及差额 − 工资「实付」（工资不管显示口径，资金一律按实际付出算）。
+约定：金额全部为整数分；全部按现金流（银行到账日），没到账的不算。
+- 收入 = 现金（录入）+ GP / Wolt / Foodora / Lieferando 的银行到账（含按录入补回的手续费 / 抽成）+ 其他收入。
+- 手续费 / 抽成 = 到账所对应销售期间的录入营业额 − 实际到账，作为支出。
+- 资金口径的结果 = 现金 + 全部银行到账 + 其他收入 − 支出 − 工资「实付」。
 """
 from . import payroll as P
 from .db import CHANNELS
@@ -33,52 +33,74 @@ def cat_totals(exps) -> dict:
     return dict(sorted(out.items()))
 
 
-def platform_gap(db, y, m, ch_totals) -> dict:
-    """{渠道: {gross, payout, gap}}，只含本月有银行到账记录的平台（没导入银行流水的平台不算，避免把全部毛额当佣金）。"""
-    pay = db.platform_payout_totals(y, m)
-    return {c: {"gross": ch_totals[c], "payout": pay[c], "gap": ch_totals[c] - pay[c]} for c in PLATFORMS if c in pay}
-
-
 def month_summary(db, y, m) -> dict:
-    """report_basis（设置）：'cash' = 现金流口径（默认）：收入 = 实际到手 —— 现金取录入，刷卡 / 外卖平台取银行实际到账，
-    没有导入银行到账记录的渠道按 0 计并列入 missing；'gross' = 营业额口径：收入 = 录入的毛额，平台差额另计为支出。"""
+    """本月现金流（只算已经到账的，没到账的都不算）：
+    - 现金：录入的现金收入；
+    - 平台（Lieferando / Foodora / Wolt）：以平台账单 PDF 为准，账单的到账日期落在本月的才算；收入 = 到账 + 抽成，抽成 = 账单上的费用（含增值税）。
+      到账日期取匹配到的银行入账日（没有打款的账单按账单日）；还没到账的账单不算。
+    - GP（刷卡）/ Wolt / Foodora / Lieferando 的银行收入（没有账单接管的）：本月银行实际到账的收入（「银行流水 → 收入」里勾选导入的）。
+      每笔到账对应一个销售期间，该期间录入的营业额 − 到账 = 刷卡机手续费 / 平台抽成，作为支出；
+      期间内没有录入营业额的（例如软件启用之前的），按到账金额计，不算手续费；
+    - 其他收入：类型选「其他收入」的银行入账。"""
     rows, exps = db.revenues_in_month(y, m), db.expenses_in_month(y, m)
-    gross = {c: sum(r[c] for r in rows) for c in CHANNELS}
-    mode = db.get_setting("report_basis", "cash")
-    pay_in = db.platform_payout_totals(y, m)                 # 按销售归属月份：本月销售的真实到手
-    pay_recv = db.platform_payout_totals(y, m, by="date")    # 按银行到账日期：本月银行里实际收到的钱
-    missing = []
-    if mode == "cash":
-        ch = {}
-        for c in CHANNELS:
-            if c == "cash" or c in PLATFORMS:
-                ch[c] = gross[c]                      # 现金、外卖平台：录入的营业额（平台抽成另列为支出）
-            else:
-                ch[c] = pay_in.get(c, 0)              # 刷卡：银行结算实际到账（已扣手续费）
-                if c not in pay_in and gross[c]:
-                    missing.append(c)
-        missing += [c for c in PLATFORMS if gross[c] and c not in pay_in]
-    else:
-        ch = dict(gross)
+    gross = {c: sum(r[c] for r in rows) for c in CHANNELS}      # 录入的营业额（参考）
+    detail, other = {}, 0
+    for st in db.statements_arriving_in_month(y, m):             # 平台账单 PDF：到账和抽成以账单为准（收入 = 到账 + 抽成）
+        d = detail.setdefault(st["platform"], {"recorded": 0, "arrival": 0, "fee": 0, "unmatched": 0, "vat": 0})
+        d["arrival"] += st["payout"]
+        d["recorded"] += st["payout"] + st["fees"]
+        d["fee"] += st["fees"]
+        d["vat"] += st["vat"]
+    for a in db.bank_incomes_in_month(y, m):
+        if a["matched_stmt"] is not None:                        # 已被账单接管，不重复计入
+            continue
+        c = a["channel"]
+        if c not in CHANNELS or c == "cash":
+            other += a["amount"]
+            continue
+        d = detail.setdefault(c, {"recorded": 0, "arrival": 0, "fee": 0, "unmatched": 0, "vat": 0})
+        rec = db.revenue_channel_between(c, a["period_start"], a["period_end"]) if a["period_start"] and a["period_end"] else 0
+        d["arrival"] += a["amount"]
+        if rec > a["amount"]:
+            d["recorded"] += rec
+            d["fee"] += rec - a["amount"]
+        else:                                                    # 没有对应的录入：按到账金额计，不算手续费
+            d["recorded"] += a["amount"]
+            d["unmatched"] += 1
+    ch = {"cash": gross["cash"]}
+    for c in CHANNELS:
+        if c != "cash":
+            ch[c] = detail.get(c, {}).get("recorded", 0)
+    if other:
+        ch["other"] = other
+    fees = {c: d["fee"] for c, d in detail.items() if d["fee"]}
+    commission = sum(fees.values())                              # 刷卡机手续费 + 平台抽成
     income = sum(ch.values())
-    if mode == "cash":
-        recv = {c: (gross[c] if c == "cash" else pay_recv.get(c, 0)) for c in CHANNELS}
-    else:
-        recv = dict(ch)
-    income_received = sum(recv.values())
+    missing = [c for c in CHANNELS if c != "cash" and gross[c] and c not in detail]   # 有录入但本月没到账记录（不计入）
     basis = db.get_setting("payroll_basis", "payable")
     prow = P.month_rows(db, y, m)
     pay_total = P.payroll_expense(prow, basis)
     pay_paid = P.payroll_expense(prow, "paid")
-    gap = platform_gap(db, y, m, gross)                      # 毛额 vs 到账（现金流口径下仅供参考）
-    commission = sum(v["gap"] for v in gap.values())         # 平台抽成 = 平台营业额（录入）− 到账（按销售所属月份）
     regular = sum(e["amount"] for e in exps)
+    cash_exp = sum(e["amount"] for e in exps if (e["method"] or "cash") == "cash")      # 现金支出
+    bank_exp = regular - cash_exp                                                         # 银行支出
     total_exp = regular + pay_total + commission
-    return {"mode": mode, "gross_channels": gross, "gross_income": sum(gross.values()), "missing": missing,
-            "channels": ch, "income": income, "received_channels": recv, "income_received": income_received, "exps": exps, "cats": cat_totals(exps), "regular": regular,
+    # 现金账 / 银行账分开的本月收支（工资按实付；不含期初）：现金 = 现金收支；银行 = 刷卡到账 + 转账收支；存入银行是两账之间的转移
+    frec = db.get_funds(_ym_key(y, m))
+    dep = db.cash_moves_total(y, m) + (frec["deposit_adj"] if frec else 0)
+    pay_cash_amt = sum(r["cash"] for _w, r in prow)
+    c_in, c_out = ch["cash"], cash_exp + pay_cash_amt
+    b_in, b_out = income - commission - c_in, bank_exp + pay_paid - pay_cash_amt
+    flows = {"cash": {"in": c_in, "out": c_out, "transfer": -dep, "net": c_in - c_out - dep},
+             "bank": {"in": b_in, "out": b_out, "transfer": dep, "net": b_in - b_out + dep}}
+    return {"flows": flows, "mode": "cash", "gross_channels": gross, "gross_income": sum(gross.values()), "missing": missing,
+            "channels": ch, "income": income, "income_received": income - commission, "timing": 0,
+            "exps": exps, "cats": cat_totals(exps), "regular": regular,
             "basis": basis, "prow": prow, "pay_total": pay_total, "pay_paid": pay_paid,
-            "pay_cash": sum(r["cash"] for _w, r in prow), "gap": gap, "commission": commission,
-            "timing": (income_received - (income - commission)) if mode == "cash" else 0,
+            "pay_cash": sum(r["cash"] for _w, r in prow), "cash_exp": cash_exp, "bank_exp": bank_exp,
+            "gap": {c: {"gross": d["recorded"], "payout": d["arrival"], "gap": d["fee"], "vat": d["vat"]} for c, d in detail.items()},
+            "stmt_pending": (len(db.statements_pending()), sum(r["payout"] for r in db.statements_pending())),
+            "fees": fees, "commission": commission,
             "total_expenses": total_exp, "profit": income - total_exp}
 
 
@@ -92,9 +114,11 @@ def prev_ym(y, m):
 
 
 def funds(db, y, m, _depth=0) -> dict:
-    """某月的资金情况。期初：mode=manual 用手动输入；mode=software 用上个月的期末（上个月没有资金记录则缺失）。
-    期末：软件计算（期初 + 本月资金口径结果；现金 = 期初现金 + 现金营业额 − 现金工资 − 存入银行，银行 = 总额 − 现金）；
-    手动填了现金盘点 / 银行实际余额时，以手动值为准（采用值），并给出与软件计算的差额。"""
+    """某月现金 / 银行两个账户的资金账。
+    期初：mode=manual 用手动输入；mode=software 用上个月的期末采用值（上个月没有资金记录则缺失）。
+    现金账：期初 + 现金营业额 − 现金支出 − 现金发放工资 − 存入银行；
+    银行账：期初 + 本月银行到账 + 存入银行 − 银行支出 − 转账工资。
+    软件计算 = 以上两个账户的期末；手动记录的真实余额（现金实有、银行账户余额）优先，两者之差 = 差额。"""
     rec = db.get_funds(_ym_key(y, m))
     s = month_summary(db, y, m)
     mode = rec["mode"] if rec else "software"
@@ -108,26 +132,33 @@ def funds(db, y, m, _depth=0) -> dict:
             pf = funds(db, py, pm, _depth + 1)
             if pf["used"] is not None:
                 opening = {"cash": pf["used"]["cash"], "bank": pf["used"]["bank"]}
-    # 资金口径：本月银行 / 现金里实际收到的钱（含上月销售本月才到账的）− 实际付出
-    # （现金流口径下 income_received 已是到账金额，平台抽成不能再扣一次）
-    result = s["income_received"] - s["regular"] - (s["commission"] if s["mode"] == "gross" else 0) - s["pay_paid"]
     deposits = db.cash_moves_total(y, m) + (rec["deposit_adj"] if rec else 0)
-    out = {"mode": mode, "summary": s, "result_cash_basis": result, "deposits": deposits,
-           "opening": opening, "calc": None, "used": None, "model_gap": None, "bank_gap": None,
-           "rec": rec}
+    # income_received 已是到账金额（扣过手续费 / 抽成），不能再扣一次
+    result = s["income_received"] - s["regular"] - s["pay_paid"]
+    out = {"mode": mode, "summary": s, "result_cash_basis": result, "deposits": deposits, "opening": opening,
+           "ledger": None, "calc": None, "real": None, "used": None, "diff": None, "model_gap": None, "rec": rec}
+    real_cash = rec["close_cash"] if rec else None
+    real_bank = rec["close_bank"] if rec else None
+    out["real"] = {"cash": real_cash, "bank": real_bank, "counted_at": rec["counted_at"] if rec else None}
     if opening is None:
         return out
-    open_total = opening["cash"] + opening["bank"]
-    total_calc = open_total + result
-    cash_calc = opening["cash"] + s["channels"]["cash"] - s["pay_cash"] - deposits
-    out["calc"] = {"cash": cash_calc, "bank": total_calc - cash_calc, "total": total_calc}
-    cash_used = rec["close_cash"] if rec and rec["close_cash"] is not None else cash_calc
-    bank_used = rec["close_bank"] if rec and rec["close_bank"] is not None else total_calc - cash_used
-    out["used"] = {"cash": cash_used, "bank": bank_used, "total": cash_used + bank_used,
-                   "cash_manual": bool(rec and rec["close_cash"] is not None),
-                   "bank_manual": bool(rec and rec["close_bank"] is not None)}
-    out["model_gap"] = out["used"]["total"] - total_calc          # 采用值 − 软件计算：未记录的收支 / 在途款项
-    out["change"] = out["used"]["total"] - open_total             # 本月资金实际变化
+    cash_in = s["channels"]["cash"]
+    cash_out = s["cash_exp"] + s["pay_cash"]
+    bank_in = s["income_received"] - cash_in
+    bank_out = s["bank_exp"] + (s["pay_paid"] - s["pay_cash"])
+    cash_close = opening["cash"] + cash_in - cash_out - deposits
+    bank_close = opening["bank"] + bank_in + deposits - bank_out
+    out["ledger"] = {"cash": {"open": opening["cash"], "in": cash_in, "out": cash_out, "transfer": -deposits, "close": cash_close},
+                     "bank": {"open": opening["bank"], "in": bank_in, "out": bank_out, "transfer": deposits, "close": bank_close}}
+    out["calc"] = {"cash": cash_close, "bank": bank_close, "total": cash_close + bank_close}
+    cu = real_cash if real_cash is not None else cash_close
+    bu = real_bank if real_bank is not None else bank_close
+    out["used"] = {"cash": cu, "bank": bu, "total": cu + bu, "cash_manual": real_cash is not None, "bank_manual": real_bank is not None}
+    out["diff"] = {"cash": (real_cash - cash_close) if real_cash is not None else None,
+                   "bank": (real_bank - bank_close) if real_bank is not None else None,
+                   "total": out["used"]["total"] - out["calc"]["total"]}
+    out["model_gap"] = out["diff"]["total"]
+    out["change"] = out["used"]["total"] - (opening["cash"] + opening["bank"])
     return out
 
 

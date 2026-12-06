@@ -40,6 +40,8 @@ class SignedMoneyEdit(QLineEdit):
 
 
 class FundsTab(QWidget):
+    """资金结余：现金账 / 银行账分开计算；计算完后输入真实在手的现金和银行结余并保存，看与软件计算的差额。"""
+
     def __init__(self, db, tr):
         super().__init__()
         self.db, self.tr = db, tr
@@ -54,6 +56,7 @@ class FundsTab(QWidget):
         self.close_cash, self.close_bank = SignedMoneyEdit(), SignedMoneyEdit()
         self.dep_adj = SignedMoneyEdit()
         self.lbl_dep = QLabel()
+        self.lbl_counted = QLabel()
         self.lbl_warn = QLabel()
         self.lbl_warn.setWordWrap(True)
         self.lbl_warn.setStyleSheet("color:#d9534f")
@@ -71,21 +74,21 @@ class FundsTab(QWidget):
         form1 = QFormLayout()
         form1.addRow(t("fu_open_cash"), self.open_cash)
         form1.addRow(t("fu_open_bank"), self.open_bank)
+        form1.addRow(t("fu_deposit_adj"), self.dep_adj)
+        form1.addRow(self.lbl_dep)
         v1.addLayout(form1)
-        box2 = QGroupBox(t("fd_close_used"))
+        box2 = QGroupBox(t("fu_real_head"))                      # 计算完后：手动输入真实在手的现金和银行结余
         form2 = QFormLayout(box2)
-        form2.addRow(t("fu_close_cash"), self.close_cash)
-        form2.addRow(t("fu_close_bank"), self.close_bank)
-        form2.addRow(t("fu_deposit_adj"), self.dep_adj)
-        form2.addRow(self.lbl_dep)
+        form2.addRow(t("fu_real_cash"), self.close_cash)
+        form2.addRow(t("fu_real_bank"), self.close_bank)
+        form2.addRow(self.lbl_counted)
         main = QVBoxLayout(self)
         main.addLayout(top)
         main.addWidget(box1)
+        main.addWidget(self.table, 1)
         main.addWidget(box2)
         main.addWidget(self.btn_save, 0, Qt.AlignLeft)
         main.addWidget(self.lbl_warn)
-        main.addWidget(QLabel(t("fu_calc_head")))
-        main.addWidget(self.table, 1)
 
         self.month.dateChanged.connect(self.load)
         self.r_soft.toggled.connect(self._toggle)
@@ -110,26 +113,29 @@ class FundsTab(QWidget):
         self.open_bank.set_value(rec["open_bank"] if rec else None)
         self.close_cash.set_value(rec["close_cash"] if rec else None)
         self.close_bank.set_value(rec["close_bank"] if rec else None)
-        adj = rec["deposit_adj"] if rec else 0
-        self.dep_adj.set_value(adj or None)
+        self.dep_adj.set_value((rec["deposit_adj"] or None) if rec else None)
         self._toggle()
         self.refresh()
 
     def save(self):
+        cc, cb = self.close_cash.value(), self.close_bank.value()
+        from datetime import date as _d
         self.db.save_funds(
             self.key(), mode="manual" if self.r_manual.isChecked() else "software",
             open_cash=self.open_cash.value(), open_bank=self.open_bank.value(),
-            close_cash=self.close_cash.value(), close_bank=self.close_bank.value(),
-            deposit_adj=self.dep_adj.value() or 0)
+            close_cash=cc, close_bank=cb, deposit_adj=self.dep_adj.value() or 0,
+            counted_at=_d.today().isoformat() if (cc is not None or cb is not None) else None)
         self.refresh()
         self.window().statusBar().showMessage(self.tr("fu_saved"), 3000)
 
     def refresh(self):
-        """按已保存的设置显示计算结果（改了输入框要点「保存本月设置」才生效）。"""
+        """按已保存的设置显示计算结果（改了输入框要点「保存」才生效）。"""
         y, m = self.month.ym()
         f = A.funds(self.db, y, m)
         t = self.tr
         self.lbl_dep.setText(f"{t('fu_deposit_auto')}: {fmt_eur(self.db.cash_moves_total(y, m))}")
+        ca = f["real"]["counted_at"]
+        self.lbl_counted.setText(t("fu_counted", d="/".join(reversed(ca.split("-")))) if ca else "")
         self.lbl_warn.setText("")
         self.table.setRowCount(0)
 
@@ -140,17 +146,19 @@ class FundsTab(QWidget):
             for c, v in ((1, cash), (2, bank), (3, total)):
                 self.table.setItem(i, c, cell(v, right=True, bold=bold))
 
-        s = f["summary"]
-        add(t("fd_pnl"), total=fmt_eur(s["profit"]), bold=True)
-        add(t("fd_result_cb"), total=fmt_eur(f["result_cash_basis"]))
-        if f["opening"] is None:
+        fe = fmt_eur
+        add(t("fd_pnl"), total=fe(f["summary"]["profit"]), bold=True)
+        if f["ledger"] is None:
             self.lbl_warn.setText(t("fu_no_prev") if f["mode"] == "software" else t("fd_no_open"))
             return
-        o, c, u = f["opening"], f["calc"], f["used"]
-        add(t("fd_open"), fmt_eur(o["cash"]), fmt_eur(o["bank"]), fmt_eur(o["cash"] + o["bank"]))
-        add(t("fd_deposit"), fmt_eur(-f["deposits"]), fmt_eur(f["deposits"]), fmt_eur(0))
-        add(t("fd_close_calc"), fmt_eur(c["cash"]), fmt_eur(c["bank"]), fmt_eur(c["total"]))
-        add(t("fd_close_used"), fmt_eur(u["cash"]) + (" *" if u["cash_manual"] else ""),
-            fmt_eur(u["bank"]) + (" *" if u["bank_manual"] else ""), fmt_eur(u["total"]), bold=True)
-        add(t("fd_gap"), total=fmt_eur(f["model_gap"]))
-        add(t("fd_change"), total=fmt_eur(f["change"]), bold=True)
+        L, c, d = f["ledger"], f["calc"], f["diff"]
+        add(t("fd_open"), fe(L["cash"]["open"]), fe(L["bank"]["open"]), fe(L["cash"]["open"] + L["bank"]["open"]))
+        add(t("fd_income"), fe(L["cash"]["in"]), fe(L["bank"]["in"]), fe(L["cash"]["in"] + L["bank"]["in"]))
+        add(t("fd_expense"), fe(-L["cash"]["out"]), fe(-L["bank"]["out"]), fe(-(L["cash"]["out"] + L["bank"]["out"])))
+        add(t("fd_deposit"), fe(L["cash"]["transfer"]), fe(L["bank"]["transfer"]), fe(0))
+        add(t("fd_close_calc"), fe(c["cash"]), fe(c["bank"]), fe(c["total"]), bold=True)
+        r = f["real"]
+        add(t("fd_real"), fe(r["cash"]) if r["cash"] is not None else "—", fe(r["bank"]) if r["bank"] is not None else "—",
+            fe(f["used"]["total"]) if f["used"]["cash_manual"] or f["used"]["bank_manual"] else "—", bold=True)
+        add(t("fd_diff"), fe(d["cash"]) if d["cash"] is not None else "—", fe(d["bank"]) if d["bank"] is not None else "—",
+            fe(d["total"]) if (f["used"]["cash_manual"] or f["used"]["bank_manual"]) else "—", bold=True)

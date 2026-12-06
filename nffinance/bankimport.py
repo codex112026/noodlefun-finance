@@ -343,3 +343,71 @@ def payout_period(desc: str, booking: date, channel: str) -> str:
                 pass
     d = booking - timedelta(days=PAYOUT_LAG_DAYS.get(channel, 0))
     return f"{d.year}-{d.month:02d}"
+
+
+# ------------------------------------------------------------------ 银行收入：类型 + 对应的销售期间
+INCOME_TYPES = ("card", "wolt", "foodora", "lieferando", "other", "deposit")  # GP / Wolt / Foodora / Lieferando / 其他收入 / 现金存入银行
+
+
+def income_type(desc: str) -> str:
+    """按银行说明猜收入类型（只是默认选项，用户自己选择并勾选）。"""
+    d = desc.lower()
+    if "global payments" in d and _SETTLE_RE.search(desc):
+        return "card"
+    ch = guess_channel(desc)
+    if ch in ("lieferando", "foodora", "wolt"):
+        return ch
+    if "eigenerlag" in d:
+        return "deposit"
+    return "other"
+
+
+def _month_end(d: date) -> date:
+    return (d.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+
+
+def _foodora_bounds(y: int, m: int):
+    return [date(y, m, 7), date(y, m, 15), date(y, m, 22), _month_end(date(y, m, 1))]
+
+
+def income_period(channel: str, booking: date, desc: str = "", prev_end=None):
+    """这笔到账对应的销售期间 (start, end)；确定不了返回 (None, None)。结算周期按 10、11 月账单归纳：
+    GP：结算说明里的截止日，起点 = 上一次结算次日（没有就从当月 1 日）；
+    Wolt：半月（1–15 / 16–月底），到账在期末后 1–2 天；
+    Lieferando：每周日–周六，周六后的第一个周二前后到账；
+    Foodora：每月 1–7、8–15、16–22、23–月底，到账在期末后 3–4 天。"""
+    if channel == "card":
+        m = _SETTLE_RE.search(desc)
+        if not m:
+            return None, None
+        try:
+            end = date(2000 + int(m.group(4)), int(m.group(3)), int(m.group(2)))
+        except ValueError:
+            return None, None
+        start = prev_end + timedelta(days=1) if prev_end and prev_end < end else end.replace(day=1)
+        return start, end
+    if channel == "wolt":
+        end = booking.replace(day=1) - timedelta(days=1) if booking.day <= 15 else booking.replace(day=15)
+        return (end.replace(day=1) if end.day == 15 else end.replace(day=16)), end
+    if channel == "lieferando":
+        d = booking - timedelta(days=1)
+        while d.weekday() != 5:
+            d -= timedelta(days=1)
+        return d - timedelta(days=6), d
+    if channel == "foodora":
+        c = booking - timedelta(days=2)
+        prev_m = c.replace(day=1) - timedelta(days=1)
+        cands = sorted(_foodora_bounds(prev_m.year, prev_m.month) + _foodora_bounds(c.year, c.month))
+        end = max(b for b in cands if b <= c)
+        prev = max(b for b in cands if b < end)
+        return prev + timedelta(days=1), end
+    return None, None
+
+
+def income_period_for(known_ends, channel: str, booking: date, desc: str = ""):
+    """同 income_period，但 GP 的起点用已知的上一次结算截止日（known_ends：同渠道已记录的期间截止日）。"""
+    s0, e0 = income_period(channel, booking, desc)
+    if channel == "card" and e0:
+        prev = max((x for x in known_ends if x < e0), default=None)
+        return income_period(channel, booking, desc, prev)
+    return s0, e0
