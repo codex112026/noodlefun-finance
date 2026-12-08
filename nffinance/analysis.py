@@ -44,19 +44,23 @@ def month_summary(db, y, m) -> dict:
     - 其他收入：类型选「其他收入」的银行入账。"""
     rows, exps = db.revenues_in_month(y, m), db.expenses_in_month(y, m)
     gross = {c: sum(r[c] for r in rows) for c in CHANNELS}      # 录入的营业额（参考）
-    detail, other = {}, 0
+    detail, other, items, other_items = {}, 0, {}, []
     for st in db.statements_arriving_in_month(y, m):             # 平台账单 PDF：到账和抽成以账单为准（收入 = 到账 + 抽成）
         d = detail.setdefault(st["platform"], {"recorded": 0, "arrival": 0, "fee": 0, "unmatched": 0, "vat": 0})
         d["arrival"] += st["payout"]
         d["recorded"] += st["payout"] + st["fees"]
         d["fee"] += st["fees"]
         d["vat"] += st["vat"]
+        items.setdefault(st["platform"], []).append({"src": "stmt", "date": st["arrival_date"], "p_start": st["p_start"], "p_end": st["p_end"],
+                                                      "payout": st["payout"], "fee": st["fees"], "vat": st["vat"], "gross": st["payout"] + st["fees"],
+                                                      "how": st["arrival_src"]})
     for a in db.bank_incomes_in_month(y, m):
         if a["matched_stmt"] is not None:                        # 已被账单接管，不重复计入
             continue
         c = a["channel"]
         if c not in CHANNELS or c == "cash":
             other += a["amount"]
+            other_items.append({"date": a["date"], "amount": a["amount"], "note": a["note"]})
             continue
         d = detail.setdefault(c, {"recorded": 0, "arrival": 0, "fee": 0, "unmatched": 0, "vat": 0})
         rec = db.revenue_channel_between(c, a["period_start"], a["period_end"]) if a["period_start"] and a["period_end"] else 0
@@ -67,6 +71,9 @@ def month_summary(db, y, m) -> dict:
         else:                                                    # 没有对应的录入：按到账金额计，不算手续费
             d["recorded"] += a["amount"]
             d["unmatched"] += 1
+        items.setdefault(c, []).append({"src": "bank", "date": a["date"], "p_start": a["period_start"], "p_end": a["period_end"],
+                                        "payout": a["amount"], "recorded": rec, "fee": max(0, rec - a["amount"]),
+                                        "gross": max(rec, a["amount"]), "matched": rec > a["amount"]})
     ch = {"cash": gross["cash"]}
     for c in CHANNELS:
         if c != "cash":
@@ -93,7 +100,7 @@ def month_summary(db, y, m) -> dict:
     b_in, b_out = income - commission - c_in, bank_exp + pay_paid - pay_cash_amt
     flows = {"cash": {"in": c_in, "out": c_out, "transfer": -dep, "net": c_in - c_out - dep},
              "bank": {"in": b_in, "out": b_out, "transfer": dep, "net": b_in - b_out + dep}}
-    return {"flows": flows, "mode": "cash", "gross_channels": gross, "gross_income": sum(gross.values()), "missing": missing,
+    return {"items": items, "other_items": other_items, "cash_days": sum(1 for r in rows if r["cash"]), "flows": flows, "mode": "cash", "gross_channels": gross, "gross_income": sum(gross.values()), "missing": missing,
             "channels": ch, "income": income, "income_received": income - commission, "timing": 0,
             "exps": exps, "cats": cat_totals(exps), "regular": regular,
             "basis": basis, "prow": prow, "pay_total": pay_total, "pay_paid": pay_paid,

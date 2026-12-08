@@ -26,7 +26,9 @@ from pathlib import Path
 
 from .search import matches
 from . import analysis as _an
+from . import explain as X
 from .funds_ui import FundsTab
+from .hover import HoverExplain, ROLE_KEY, row_key
 from .income_ui import IncomeTab
 from .statements_ui import StatementsTab
 from .globalsearch import search_all
@@ -509,6 +511,7 @@ class SummaryTab(QWidget):
         self.t_split = make_table([t("sp_title"), t("fd_cash"), t("fd_bank"), t("total")])   # 现金结余 / 银行结余
         self.t_split.setMaximumHeight(190)
         self.lbl_bal = QLabel()
+        self._ms, self._basis_cur = None, "payable"
         f = self.lbl_bal.font()
         f.setBold(True)
         f.setPointSize(f.pointSize() + 4)
@@ -545,6 +548,9 @@ class SummaryTab(QWidget):
         main.addWidget(self.t_split)
         main.addWidget(self.lbl_bal, 0, Qt.AlignRight)
 
+        self._hv = [HoverExplain(self.t_ch, self._ex_ch), HoverExplain(self.t_cat, self._ex_cat),   # 鼠标停 2.5 秒显示运算过程
+                    HoverExplain(self.t_pay, self._ex_pay), HoverExplain(self.t_split, self._ex_split),
+                    HoverExplain(self.lbl_bal, self._ex_bal)]
         self.basis.currentIndexChanged.connect(self.on_basis)
         self.month.dateChanged.connect(self.reload)
         self.btn_month.clicked.connect(self.export_month)
@@ -567,29 +573,41 @@ class SummaryTab(QWidget):
         for c in [c for c, v in tot.items() if c != "other" or v]:
             i = self.t_ch.rowCount()
             self.t_ch.insertRow(i)
-            self.t_ch.setItem(i, 0, cell(self.tr(c)))
+            it0 = cell(self.tr(c))
+            it0.setData(ROLE_KEY, ["ch", c])
+            self.t_ch.setItem(i, 0, it0)
             self.t_ch.setItem(i, 1, cell(fmt_eur(tot[c]), right=True))
         i = self.t_ch.rowCount()
         self.t_ch.insertRow(i)
-        self.t_ch.setItem(i, 0, cell(self.tr("total_income"), bold=True))
+        it0 = cell(self.tr("total_income"), bold=True)
+        it0.setData(ROLE_KEY, ["total_income"])
+        self.t_ch.setItem(i, 0, it0)
         self.t_ch.setItem(i, 1, cell(fmt_eur(income), right=True, bold=True))
         cats = report._cat_totals(exps)
         basis = self.basis.currentData()
         prow = P.month_rows(self.db, y, m)
         pay_total = P.payroll_expense(prow, basis)
+        keys = {k: ["cat", k] for k in cats}
         if pay_total:
             cats[report.payroll_label(self.tr, basis)] = pay_total
+            keys[report.payroll_label(self.tr, basis)] = ["pay"]
         for c, v in ms["fees"].items():  # 刷卡机手续费 / 平台抽成（录入 − 到账）逐项列入支出
             cats[self.tr("fee_" + c)] = v
+            keys[self.tr("fee_" + c)] = ["fee", c]
+        self._ms, self._basis_cur = ms, basis
         self.t_cat.setRowCount(0)
         for k, v in cats.items():
             i = self.t_cat.rowCount()
             self.t_cat.insertRow(i)
-            self.t_cat.setItem(i, 0, cell(k))
+            it0 = cell(k)
+            it0.setData(ROLE_KEY, keys.get(k))
+            self.t_cat.setItem(i, 0, it0)
             self.t_cat.setItem(i, 1, cell(fmt_eur(v), right=True))
         i = self.t_cat.rowCount()
         self.t_cat.insertRow(i)
-        self.t_cat.setItem(i, 0, cell(self.tr("total_expenses"), bold=True))
+        it0 = cell(self.tr("total_expenses"), bold=True)
+        it0.setData(ROLE_KEY, ["total_exp"])
+        self.t_cat.setItem(i, 0, it0)
         self.t_cat.setItem(i, 1, cell(fmt_eur(sum(cats.values())), right=True, bold=True))
         self.lbl_bal.setText(f"{self.tr('balance')}: {fmt_eur(income - sum(cats.values()))}")
         fl = ms["flows"]
@@ -600,7 +618,9 @@ class SummaryTab(QWidget):
             self.t_split.insertRow(i)
             sign = -1 if key == "out" else 1
             vals = (fl["cash"][key] * sign, fl["bank"][key] * sign)
-            self.t_split.setItem(i, 0, cell(lab, bold=bold))
+            it0 = cell(lab, bold=bold)
+            it0.setData(ROLE_KEY, ["split", key])
+            self.t_split.setItem(i, 0, it0)
             for col, v in ((1, vals[0]), (2, vals[1]), (3, vals[0] + vals[1])):
                 self.t_split.setItem(i, col, cell(fmt_eur(v), right=True, bold=bold))
         self.t_pay.setRowCount(0)
@@ -611,6 +631,36 @@ class SummaryTab(QWidget):
             self.t_pay.setItem(i, 1, cell(fmt_eur(r["total"]), right=True))
             self.t_pay.setItem(i, 2, cell(fmt_eur(r["paid"]), right=True))
             self.t_pay.setItem(i, 3, cell(fmt_eur(r["cum"]), right=True, bold=True))
+
+    # ---- 鼠标停在数字上 2.5 秒：运算过程和用到的数据 ----
+    def _ex_ch(self, row, col):
+        k = row_key(self.t_ch, row)
+        if col != 1 or not k or self._ms is None:
+            return None
+        y, m = self.month.ym()
+        return X.income_total(self._ms, self.tr) if k[0] == "total_income" else X.income_channel(self._ms, self.tr, k[1], y, m)
+
+    def _ex_cat(self, row, col):
+        k = row_key(self.t_cat, row)
+        if col != 1 or not k or self._ms is None:
+            return None
+        if k[0] == "cat":
+            return X.expense_category(self._ms, self.tr, k[1])
+        if k[0] == "fee":
+            return X.fee_line(self._ms, self.tr, k[1])
+        if k[0] == "pay":
+            return X.payroll_total_line(self._ms, self.tr, self._basis_cur)
+        return X.expense_total(self._ms, self.tr)
+
+    def _ex_pay(self, row, col):
+        return X.payroll_cell(self._ms, self.tr, row, col) if self._ms is not None else None
+
+    def _ex_split(self, row, col):
+        k = row_key(self.t_split, row)
+        return X.split_cell(self._ms, self.tr, k[1], col) if (k and col and self._ms is not None) else None
+
+    def _ex_bal(self):
+        return X.balance(self._ms, self.tr) if self._ms is not None else None
 
     def on_basis(self):
         self.db.set_setting("payroll_basis", self.basis.currentData())

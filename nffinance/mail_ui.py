@@ -11,12 +11,13 @@ from PySide6.QtWidgets import (
 
 from . import mailer as M
 from . import secret
-from .paths import get_config, set_config
+from .paths import data_dir, get_config, set_config
 from .widgets import MonthPicker
 
 
 class _BG(QObject):
     done = Signal(object, object, object)  # 结果, 异常, 回调
+    progress = Signal(str)                 # 进度文字（后台线程 → 界面线程）
 
 
 class MailDialog(QDialog):
@@ -153,9 +154,16 @@ class MailDialog(QDialog):
         self.on_method()
 
     def show_login_state(self):
+        from . import graph as G
         u = self.db.get_setting("mail_graph_user", "")
         has_cache = bool(get_config("mail_graph_cache"))
-        self.lbl_login.setText(self.tr("graph_signed_in", u=u) if (u and has_cache) else self.tr("graph_not_signed"))
+        if not (u and has_cache):
+            self.lbl_login.setText(self.tr("graph_not_signed"))
+            return
+        granted = [x for x in self.db.get_setting("mail_graph_scopes", "").split(",") if x]
+        miss = G.missing_scopes(granted)       # 旧版本登录的缓存只有 Mail.Send：提示重新授权
+        self.lbl_login.setText(self.tr("graph_need_relogin", miss=", ".join(miss)) if miss
+                               else self.tr("graph_signed_in", u=u))
 
     def on_method(self):
         graph = self.method.currentData() == "graph"
@@ -200,15 +208,16 @@ class MailDialog(QDialog):
         return self.user.text().strip() or self.sender.text().strip()
 
     # ---------- 后台线程 ----------
-    def run_bg(self, fn, cb, busy_text):
+    def run_bg(self, fn, cb, busy_text, progress=False):
         self.set_busy(True, busy_text)
         bg = _BG()
         self._bgs.append(bg)
         bg.done.connect(self._on_bg)  # 绑定方法 → 回到界面线程执行
+        bg.progress.connect(self.status.setText)
 
         def work():
             try:
-                bg.done.emit(fn(), None, cb)
+                bg.done.emit(fn(bg.progress.emit) if progress else fn(), None, cb)
             except Exception as e:  # noqa: BLE001
                 bg.done.emit(None, e, cb)
 
@@ -237,24 +246,52 @@ class MailDialog(QDialog):
         cache = secret.unprotect(get_config("mail_graph_cache"))
         hint = self.db.get_setting("mail_graph_user", "") or None
 
-        def job():
+        G.set_language(self.tr.lang)
+        try:
+            G.enable_file_log(str(data_dir() / "graph.log"))   # 诊断日志：只含阶段、状态码、错误码、request-id、权限名
+        except OSError:
+            pass
+        t = self.tr
+
+        def job(emit=None):
             auth = G.GraphAuth(cid, tid, cache)
             r = auth.token(interactive=True, login_hint=hint)
+            scopes = G.token_scopes(r)
             if send_args:
-                G.send(r["access_token"], *send_args)
-            return auth.username(), auth.cache_text()
+                def prog(stage, done, total):
+                    if emit is None:
+                        return
+                    if stage == "upload":
+                        emit(t("mail_prog_upload", pct=int(done * 100 / max(total, 1)), done=M.human_size(done), total=M.human_size(total)))
+                    elif stage == "create_draft":
+                        emit(t("mail_prog_draft"))
+                    else:
+                        emit(t("mail_prog_send"))
+                G.send(r["access_token"], *send_args, progress=prog)
+            return auth.username(), auth.cache_text(), scopes
 
         return job
 
     def _graph_done(self, res):
-        user, cache = res
+        user, cache = res[0], res[1]
         if cache:
             enc = secret.protect(cache)
             if enc:
                 set_config("mail_graph_cache", enc)
         if user:
             self.db.set_setting("mail_graph_user", user)
+        if len(res) > 2 and res[2]:
+            self.db.set_setting("mail_graph_scopes", ",".join(res[2]))   # 只存权限名
         self.show_login_state()
+
+    def _graph_failed(self, err):
+        """Graph 失败：401 / 403 / 缺权限时清除旧令牌缓存，避免继续使用无效或缺权限的令牌。"""
+        from . import graph as G
+        text = self.tr("mail_failed") + str(err)
+        if isinstance(err, G.GraphError) and err.needs_relogin:
+            self.logout()
+            text += "\n\n" + self.tr("mail_relogin_done")
+        QMessageBox.warning(self, self.tr("mail_title"), text)
 
     def login(self):
         ids = self._graph_ids()
@@ -264,16 +301,18 @@ class MailDialog(QDialog):
 
         def done(res, err):
             if err:
-                QMessageBox.warning(self, self.tr("graph_login"), self.tr("mail_failed") + str(err))
+                self._graph_failed(err)
                 return
             self._graph_done(res)
-            QMessageBox.information(self, self.tr("graph_login"), self.tr("graph_signed_in", u=res[0]))
+            QMessageBox.information(self, self.tr("graph_login"), self.tr("graph_signed_in", u=res[0])
+                                    + "\n" + self.tr("graph_scopes_ok", s=", ".join(res[2])))
 
         self.run_bg(self._graph_job(*ids), done, self.tr("graph_waiting"))
 
     def logout(self):
         set_config("mail_graph_cache", None)
         self.db.set_setting("mail_graph_user", "")
+        self.db.set_setting("mail_graph_scopes", "")
         self.show_login_state()
 
     # ---------- 动作 ----------
@@ -378,7 +417,10 @@ class MailDialog(QDialog):
 
             def after_send(r, e):
                 if e:
-                    QMessageBox.warning(self, self.tr("mail_title"), self.tr("mail_failed") + str(e))
+                    if use_graph:
+                        self._graph_failed(e)
+                    else:
+                        QMessageBox.warning(self, self.tr("mail_title"), self.tr("mail_failed") + str(e))
                     return
                 if use_graph:
                     self._graph_done(r)
@@ -388,7 +430,7 @@ class MailDialog(QDialog):
             if use_graph:
                 cid, tid = self.client_id.text().strip(), self.tenant_id.text().strip()
                 job = self._graph_job(cid, tid, (rcpt, subject, body, tmp))
-                self.run_bg(job, after_send, self.tr("graph_waiting"))
+                self.run_bg(job, after_send, self.tr("graph_waiting"), progress=True)
             else:
                 args = (self.host.text().strip(), self.port.value(), self.sec.currentData(), self.login_name(), pw,
                         self.sender.text().strip(), rcpt, subject, body, tmp)

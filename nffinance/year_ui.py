@@ -12,6 +12,8 @@ from . import report
 from . import yearly
 from .db import CHANNELS
 from .i18n import fmt_eur
+from . import explain as X
+from .hover import HoverExplain, ROLE_KEY, row_key
 from .widgets import cell, make_table
 
 
@@ -57,6 +59,9 @@ class YearTab(QWidget):
         main.addLayout(low)
         main.addWidget(self.lbl_total, 0, Qt.AlignRight)
 
+        self._ov = None
+        self._hv = [HoverExplain(self.table, self._ex_month), HoverExplain(self.t_ch, self._ex_ch),   # 鼠标停 2.5 秒显示运算过程
+                    HoverExplain(self.t_cat, self._ex_cat), HoverExplain(self.lbl_total, self._ex_total)]
         self.year.valueChanged.connect(self.reload)
         self.btn_pdf.clicked.connect(self.export)
         self.reload()
@@ -76,12 +81,15 @@ class YearTab(QWidget):
         t = self.tr
         self.lbl_basis.setText(t("year_basis", b=t("basis_payable") if basis == "payable" else t("basis_paid")))
         ov = yearly.year_overview(self.db, y, basis)
+        self._ov = ov
         self.table.setRowCount(0)
         rows = [(f"{x['m']:02d} / {y}", x, False) for x in ov["months"]] + [(t("year_total"), ov["total"], True)]
         for label, x, bold in rows:
             i = self.table.rowCount()
             self.table.insertRow(i)
-            self.table.setItem(i, 0, cell(label, bold=bold))
+            it0 = cell(label, bold=bold)
+            it0.setData(ROLE_KEY, ["total"] if bold else ["month", x["m"]])
+            self.table.setItem(i, 0, it0)
             self.table.setItem(i, 1, self._money(x["income"], bold))
             self.table.setItem(i, 2, self._money(x["expense"], bold))
             self.table.setItem(i, 3, self._money(x["payroll"], bold))
@@ -91,7 +99,9 @@ class YearTab(QWidget):
         for c in [c for c, v in ov["channels"].items() if c != "other" or v]:
             i = self.t_ch.rowCount()
             self.t_ch.insertRow(i)
-            self.t_ch.setItem(i, 0, cell(t(c)))
+            it0 = cell(t(c))
+            it0.setData(ROLE_KEY, ["ch", c])
+            self.t_ch.setItem(i, 0, it0)
             self.t_ch.setItem(i, 1, self._money(ov["channels"][c]))
         cats = dict(ov["categories"])
         if ov["payroll_total"]:
@@ -100,9 +110,28 @@ class YearTab(QWidget):
         for k, v in cats.items():
             i = self.t_cat.rowCount()
             self.t_cat.insertRow(i)
-            self.t_cat.setItem(i, 0, cell(k))
+            it0 = cell(k)
+            it0.setData(ROLE_KEY, ["cat", k])
+            self.t_cat.setItem(i, 0, it0)
             self.t_cat.setItem(i, 1, self._money(v))
         self.lbl_total.setText(f"{t('year_balance')} {y}: {fmt_eur(ov['total']['balance'])}")
+
+    def _ex_month(self, row, col):
+        k = row_key(self.table, row)
+        if not k or not col or self._ov is None:
+            return None
+        return X.year_cell(self.db, self.tr, self.year.value(), self.basis(), k, col, self._ov)
+
+    def _ex_ch(self, row, col):
+        k = row_key(self.t_ch, row)
+        return X.year_channel(self._ov, self.tr, k[1], self.db, self.year.value()) if (k and col == 1 and self._ov) else None
+
+    def _ex_cat(self, row, col):
+        k = row_key(self.t_cat, row)
+        return X.year_category(self._ov, self.tr, k[1], self.db, self.year.value(), self.basis()) if (k and col == 1 and self._ov) else None
+
+    def _ex_total(self):
+        return X.year_balance(self._ov, self.tr, self.year.value()) if self._ov else None
 
     def export(self):
         y = self.year.value()

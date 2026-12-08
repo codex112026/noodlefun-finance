@@ -7,6 +7,8 @@ from PySide6.QtWidgets import (
 from . import analysis as A
 from .funds_ui import SignedMoneyEdit
 from .i18n import fmt_eur
+from . import explain as X
+from .hover import HoverExplain, ROLE_KEY, row_key
 from .widgets import MonthPicker, cell, make_table
 
 
@@ -91,6 +93,8 @@ class ProfitTab(QWidget):
         main.addWidget(self.table, 1)
         main.addWidget(self.lbl_info)
 
+        self._p = None
+        self._hv = [HoverExplain(self.table, self._explain), HoverExplain(self.lbl_info, self._explain_info)]   # 鼠标停 2.5 秒
         self.month.dateChanged.connect(self.load)
         self.btn_apply.clicked.connect(self.save)
         self.btn_groups.clicked.connect(self.edit_groups)
@@ -120,6 +124,7 @@ class ProfitTab(QWidget):
         y, m = self.month.ym()
         t = self.tr
         p = A.profit(self.db, y, m, self.target.value() / 100)
+        self._p = p
         R = p["revenue"]
         rows = [("pr_revenue_cash", R), ("pr_food", p["food"]), ("platform_gap", p["commission"]), ("pr_gross", p["gross_profit"]),
                 ("pr_labor", p["labor"]), ("pr_fixed", p["fixed"]), ("pr_other", p["other"])]
@@ -131,7 +136,9 @@ class ProfitTab(QWidget):
             i = self.table.rowCount()
             self.table.insertRow(i)
             bold = key in ("pr_gross", "pr_total_cost", "pr_profit")
-            self.table.setItem(i, 0, cell(t(key), bold=bold))
+            it0 = cell(t(key), bold=bold)
+            it0.setData(ROLE_KEY, key)
+            self.table.setItem(i, 0, it0)
             self.table.setItem(i, 1, cell(fmt_eur(v), right=True, bold=bold))
             self.table.setItem(i, 2, cell(pct(v / R) if R > 0 else "", right=True, bold=bold))
             self.table.setItem(i, 3, cell(fmt_eur(int(round(v * 10000 / R))) if R > 0 else "", right=True, bold=bold))
@@ -148,3 +155,10 @@ class ProfitTab(QWidget):
             lines.append(f"{t('pr_up_target', t=pct(tm))}: {pct(p['price_up_target'])}")
         lines.append(t("pr_basis_note", b=t("basis_payable") if p["summary"]["basis"] == "payable" else t("basis_paid")))
         self.lbl_info.setText("\n".join(lines))
+
+    def _explain(self, row, col):
+        k = row_key(self.table, row)
+        return X.profit_cell(self._p, self.tr, k, col) if (k and col and self._p is not None) else None
+
+    def _explain_info(self):
+        return X.profit_info(self._p, self.tr) if self._p is not None else None

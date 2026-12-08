@@ -250,8 +250,8 @@ _T = {
     "graph_need_ids": {"zh": "请填写应用程序 ID 和租户 ID", "de": "Bitte Anwendungs-ID und Mandanten-ID eingeben"},
     "graph_waiting": {"zh": "请在弹出的浏览器窗口里登录…", "de": "Bitte im Browserfenster anmelden…"},
     "graph_hint": {
-        "zh": "一次性设置：Microsoft Entra 管理中心 → 应用注册 → 新注册；平台选“移动和桌面应用程序”，重定向 URI 填 http://localhost；API 权限添加 Microsoft Graph → 委托的权限 → Mail.Send；把概览页的应用程序 ID 和目录 ID 填到上面。发件人就是登录的账号。",
-        "de": "Einmalige Einrichtung: Microsoft Entra Admin Center → App-Registrierungen → Neu; Plattform „Mobil- und Desktopanwendungen“, Umleitungs-URI http://localhost; API-Berechtigung Microsoft Graph → Delegiert → Mail.Send; Anwendungs-ID und Verzeichnis-ID oben eintragen. Absender ist das angemeldete Konto.",
+        "zh": "一次性设置：Microsoft Entra 管理中心 → 应用注册 → 新注册；平台选“移动和桌面应用程序”，重定向 URI 填 http://localhost；API 权限添加 Microsoft Graph → 委托的权限 → Mail.Send、Mail.ReadWrite（大附件需要）、User.Read；把概览页的应用程序 ID 和目录 ID 填到上面。发件人就是登录的账号。改过权限后请先「退出登录」再重新登录授权。",
+        "de": "Einmalige Einrichtung: Microsoft Entra Admin Center → App-Registrierungen → Neu; Plattform „Mobil- und Desktopanwendungen“, Umleitungs-URI http://localhost; API-Berechtigung Microsoft Graph → Delegiert → Mail.Send, Mail.ReadWrite (für große Anhänge) und User.Read; Anwendungs-ID und Verzeichnis-ID oben eintragen. Absender ist das angemeldete Konto. Nach Änderung der Berechtigungen zuerst „Abmelden“, dann neu anmelden und zustimmen.",
     },
     "bank_menu": {"zh": "银行流水导入…", "de": "Kontoauszug importieren…"},
     "bank_title": {"zh": "导入银行流水（CSV / Excel）", "de": "Kontoauszug importieren (CSV / Excel)"},
@@ -498,6 +498,12 @@ _T = {
     "st_skipped_head": {"zh": '跳过的文件（不是对账单，如 Wolt 发票，里面的信息已包含在对账单里）：', "de": 'Übersprungen (keine Abrechnung, z. B. Wolt-Rechnung – bereits in der Abrechnung enthalten):'},
     "st_pending_note": {"zh": '有 {n} 张平台账单还没到账（没匹配到银行流水、也没手动设日期），不计入本月：打款合计 {a}。', "de": '{n} Plattform-Abrechnungen noch nicht eingegangen (keine Bankbuchung/kein Datum), zählen nicht: Auszahlung {a}.'},
     "st_hint": {"zh": '账单为准：平台的到账和抽成取自账单 PDF（收入 = 到账 + 抽成）。到账日期自动取匹配到的银行入账日（先在「银行流水」导入流水，并把平台打款勾选为收入）；没有打款的周余额结转，按账单日记。双击一行可手动设到账日期。Wolt 的增值税按 20% 估算（≈）。', "de": 'Maßgeblich sind die Abrechnungen: Auszahlung und Abzüge aus dem PDF (Einnahmen = Auszahlung + Abzüge). Eingangsdatum = Buchungsdatum der passenden Bankbuchung (zuerst Kontoauszug importieren und die Auszahlung als Einnahme ankreuzen); Wochen ohne Auszahlung: Saldo wird übertragen, Datum = Rechnungsdatum. Doppelklick = Datum manuell. Wolt-USt geschätzt (20 %) (≈).'},
+    "graph_need_relogin": {"zh": '已登录，但缺少权限（{miss}）：请点「登录 Microsoft 365」重新授权', "de": 'Angemeldet, aber Berechtigung fehlt ({miss}): bitte „Bei Microsoft 365 anmelden“ und erneut zustimmen'},
+    "graph_scopes_ok": {"zh": '已授权的权限：{s}', "de": 'Erteilte Berechtigungen: {s}'},
+    "mail_prog_draft": {"zh": '正在创建邮件草稿…', "de": 'Entwurf wird erstellt…'},
+    "mail_prog_upload": {"zh": '正在上传附件 {pct}%（{done} / {total}）…', "de": 'Anhang wird hochgeladen {pct}% ({done} / {total})…'},
+    "mail_prog_send": {"zh": '正在发送邮件…', "de": 'E-Mail wird gesendet…'},
+    "mail_relogin_done": {"zh": '已退出登录并清除旧令牌。请点「登录 Microsoft 365」重新登录并同意授权，然后再发送。', "de": 'Abgemeldet, altes Token gelöscht. Bitte neu bei Microsoft 365 anmelden und zustimmen, dann erneut senden.'},
     "records_n": {"zh": "{n} 条", "de": "{n} Einträge"},
 }
 

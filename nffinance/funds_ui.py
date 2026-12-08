@@ -11,6 +11,8 @@ from PySide6.QtWidgets import (
 
 from . import analysis as A
 from .i18n import fmt_eur
+from . import explain as X
+from .hover import HoverExplain, ROLE_KEY, row_key
 from .widgets import MonthPicker, cell, make_table
 
 
@@ -90,6 +92,8 @@ class FundsTab(QWidget):
         main.addWidget(self.btn_save, 0, Qt.AlignLeft)
         main.addWidget(self.lbl_warn)
 
+        self._f = None
+        self._hv = HoverExplain(self.table, self._explain)         # 鼠标停 2.5 秒显示运算过程
         self.month.dateChanged.connect(self.load)
         self.r_soft.toggled.connect(self._toggle)
         self.btn_save.clicked.connect(self.save)
@@ -139,26 +143,37 @@ class FundsTab(QWidget):
         self.lbl_warn.setText("")
         self.table.setRowCount(0)
 
-        def add(label, cash="", bank="", total="", bold=False):
+        self._f = f
+        self._ym = (y, m)
+
+        def add(label, cash="", bank="", total="", bold=False, key=None):
             i = self.table.rowCount()
             self.table.insertRow(i)
-            self.table.setItem(i, 0, cell(label, bold=bold))
+            it0 = cell(label, bold=bold)
+            it0.setData(ROLE_KEY, key)
+            self.table.setItem(i, 0, it0)
             for c, v in ((1, cash), (2, bank), (3, total)):
                 self.table.setItem(i, c, cell(v, right=True, bold=bold))
 
         fe = fmt_eur
-        add(t("fd_pnl"), total=fe(f["summary"]["profit"]), bold=True)
+        add(t("fd_pnl"), total=fe(f["summary"]["profit"]), bold=True, key="pnl")
         if f["ledger"] is None:
             self.lbl_warn.setText(t("fu_no_prev") if f["mode"] == "software" else t("fd_no_open"))
             return
         L, c, d = f["ledger"], f["calc"], f["diff"]
-        add(t("fd_open"), fe(L["cash"]["open"]), fe(L["bank"]["open"]), fe(L["cash"]["open"] + L["bank"]["open"]))
-        add(t("fd_income"), fe(L["cash"]["in"]), fe(L["bank"]["in"]), fe(L["cash"]["in"] + L["bank"]["in"]))
-        add(t("fd_expense"), fe(-L["cash"]["out"]), fe(-L["bank"]["out"]), fe(-(L["cash"]["out"] + L["bank"]["out"])))
-        add(t("fd_deposit"), fe(L["cash"]["transfer"]), fe(L["bank"]["transfer"]), fe(0))
-        add(t("fd_close_calc"), fe(c["cash"]), fe(c["bank"]), fe(c["total"]), bold=True)
+        add(t("fd_open"), fe(L["cash"]["open"]), fe(L["bank"]["open"]), fe(L["cash"]["open"] + L["bank"]["open"]), key="open")
+        add(t("fd_income"), fe(L["cash"]["in"]), fe(L["bank"]["in"]), fe(L["cash"]["in"] + L["bank"]["in"]), key="income")
+        add(t("fd_expense"), fe(-L["cash"]["out"]), fe(-L["bank"]["out"]), fe(-(L["cash"]["out"] + L["bank"]["out"])), key="expense")
+        add(t("fd_deposit"), fe(L["cash"]["transfer"]), fe(L["bank"]["transfer"]), fe(0), key="deposit")
+        add(t("fd_close_calc"), fe(c["cash"]), fe(c["bank"]), fe(c["total"]), bold=True, key="calc")
         r = f["real"]
         add(t("fd_real"), fe(r["cash"]) if r["cash"] is not None else "—", fe(r["bank"]) if r["bank"] is not None else "—",
-            fe(f["used"]["total"]) if f["used"]["cash_manual"] or f["used"]["bank_manual"] else "—", bold=True)
+            fe(f["used"]["total"]) if f["used"]["cash_manual"] or f["used"]["bank_manual"] else "—", bold=True, key="real")
         add(t("fd_diff"), fe(d["cash"]) if d["cash"] is not None else "—", fe(d["bank"]) if d["bank"] is not None else "—",
-            fe(d["total"]) if (f["used"]["cash_manual"] or f["used"]["bank_manual"]) else "—", bold=True)
+            fe(d["total"]) if (f["used"]["cash_manual"] or f["used"]["bank_manual"]) else "—", bold=True, key="diff")
+
+    def _explain(self, row, col):
+        k = row_key(self.table, row)
+        if not k or col == 0 or self._f is None:
+            return None
+        return X.funds_cell(self._f, self.tr, k, col, self.db, *self._ym)
