@@ -504,6 +504,8 @@ _T = {
     "mail_prog_upload": {"zh": '正在上传附件 {pct}%（{done} / {total}）…', "de": 'Anhang wird hochgeladen {pct}% ({done} / {total})…'},
     "mail_prog_send": {"zh": '正在发送邮件…', "de": 'E-Mail wird gesendet…'},
     "mail_relogin_done": {"zh": '已退出登录并清除旧令牌。请点「登录 Microsoft 365」重新登录并同意授权，然后再发送。', "de": 'Abgemeldet, altes Token gelöscht. Bitte neu bei Microsoft 365 anmelden und zustimmen, dann erneut senden.'},
+    "rev_month_total": {"zh": '{m} 录入合计（每天录入的金额之和，毛额，不是真实现金流）', "de": 'Erfasst {m} (Summe der Tageseingaben, brutto, kein Geldfluss)'},
+    "rev_days": {"zh": '{n} 天', "de": '{n} Tage'},
     "records_n": {"zh": "{n} 条", "de": "{n} Einträge"},
 }
 

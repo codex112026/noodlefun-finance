@@ -29,6 +29,7 @@ from . import analysis as _an
 from . import explain as X
 from .funds_ui import FundsTab
 from .hover import HoverExplain, ROLE_KEY, row_key
+from .single_instance import SingleInstance, bring_to_front
 from .income_ui import IncomeTab
 from .statements_ui import StatementsTab
 from .globalsearch import search_all
@@ -87,6 +88,12 @@ class RevenueTab(QWidget):
         main.addLayout(top)
         main.addWidget(QLabel(t("month_entries")))
         main.addWidget(self.table, 1)
+        self.lbl_month_total = QLabel()          # 本月每天录入的金额合计（毛额，只是录入的数字，不是现金流）
+        f2 = self.lbl_month_total.font()
+        f2.setBold(True)
+        self.lbl_month_total.setFont(f2)
+        self.lbl_month_total.setWordWrap(True)
+        main.addWidget(self.lbl_month_total)
 
         self.date.dateChanged.connect(self.on_date)
         for e in self.edits.values():
@@ -133,6 +140,11 @@ class RevenueTab(QWidget):
             tot.setFlags(tot.flags() & ~Qt.ItemIsEditable)
             self.table.setItem(i, 6, tot)
         self._loading = False
+        sums = {c: sum(r[c] for r in rows) for c in CHANNELS}
+        self.lbl_month_total.setText(
+            self.tr("rev_month_total", m=f"{d.month():02d}/{d.year()}") + ": "
+            + " | ".join(f"{self.tr(c)} {fmt_eur(v)}" for c, v in sums.items())
+            + f" | {self.tr('total')} {fmt_eur(sum(sums.values()))}  ({self.tr('rev_days', n=len(rows))})")
 
     def pick_row(self, row, _col):
         d = _date.fromisoformat(self.table.item(row, 0).data(Qt.UserRole + 1))
@@ -1002,8 +1014,17 @@ def open_database() -> Database:
 def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    # 只允许一个实例：已经有一个在运行就把它带到前台，自己退出（先于打开数据库，避免两个程序同时写同一个文件）
+    si = SingleInstance()
+    if si.already_running():
+        sys.exit(0)
+    if not si.listen() and si.already_running():     # 两个实例同时启动时，只留先监听成功的那个
+        sys.exit(0)
+    holder = []
+    si.on_activate = lambda: bring_to_front(holder[0] if holder else None)
     db = open_database()
     w = MainWindow(db)
+    holder.append(w)
     w.show()
     QTimer.singleShot(4000, w.check_month_end)
     timer = QTimer(w)
