@@ -1,5 +1,6 @@
 import calendar
 import os
+import getpass
 import sys
 import threading
 import queue
@@ -51,6 +52,7 @@ class RevenueTab(QWidget):
     changed = Signal()
     synced = Signal()
     deleted = Signal(str)
+    refresh_requested = Signal()
 
     def __init__(self, db, tr):
         super().__init__()
@@ -73,9 +75,11 @@ class RevenueTab(QWidget):
         form.addRow(t("note"), self.note)
         self.btn_save = QPushButton(t("save"))
         self.btn_del = QPushButton(t("delete"))
+        self.btn_vault_refresh = QPushButton("立即同步本月")
         btns = QHBoxLayout()
         btns.addWidget(self.btn_save)
         btns.addWidget(self.btn_del)
+        btns.addWidget(self.btn_vault_refresh)
         btns.addStretch()
         box = QGroupBox(t("tab_revenue"))
         lay = QVBoxLayout(box)
@@ -105,6 +109,7 @@ class RevenueTab(QWidget):
             e.textChanged.connect(self.update_total)
         self.btn_save.clicked.connect(self.save)
         self.btn_del.clicked.connect(self.delete)
+        self.btn_vault_refresh.clicked.connect(self.refresh_requested.emit)
         self.table.cellClicked.connect(self.pick_row)
         self.table.itemChanged.connect(self.on_item_changed)
         link_enter([self.date, *self.edits.values(), self.note], self.ask_save)
@@ -734,6 +739,8 @@ class SummaryTab(QWidget):
 # ---------------------------------------------------------------- 更新
 class VaultSyncSignals(QObject):
     done = Signal(str, bool, str)
+    reconcile_done = Signal(str, bool, object, str)
+    month_done = Signal(str, bool, object, str)
 
 
 class VaultSyncSettingsDialog(QDialog):
@@ -750,7 +757,7 @@ class VaultSyncSettingsDialog(QDialog):
         form = QFormLayout()
         form.addRow("Vault API 地址", self.url)
         form.addRow("同步密钥", self.token)
-        self.hint = QLabel("请在 Vault 后台「API 接入管理」为 NFF 创建 Token，并授予每日营业额写入权限；如需同步删除，还需授予删除权限。Token 只显示一次，可随时在 Vault 后台撤销。")
+        self.hint = QLabel("请在 Vault 后台「API 接入管理」为 NFF 创建 Token，并同时授予每日营业额读取和写入权限；如需同步删除，还需授予删除权限。Token 只显示一次，可随时在 Vault 后台撤销。")
         self.hint.setWordWrap(True)
         save = QPushButton("保存")
         cancel = QPushButton("取消")
@@ -837,12 +844,19 @@ class MainWindow(QMainWindow):
         self._manual = False
         self.vault_sig = VaultSyncSignals()
         self.vault_sig.done.connect(self.on_vault_sync_done)
+        self.vault_sig.reconcile_done.connect(self.on_vault_reconcile_done)
+        self.vault_sig.month_done.connect(self.on_vault_month_sync_done)
         self._vault_queue = queue.Queue()
+        self._vault_poll_inflight = False
         threading.Thread(target=self._vault_sync_worker, daemon=True).start()
         self.setWindowIcon(QIcon(str(resource_path("assets/icon.ico"))))
         self.resize(1000, 700)
         self.build()
-        QTimer.singleShot(0, self.sync_current_month)
+        # Vault is cloud-hosted while NFF is a local desktop app; poll the current month
+        # so Vault-side edits reach NFF without requiring the user to press Sync.
+        self.vault_poll_timer = QTimer(self)
+        self.vault_poll_timer.timeout.connect(self.poll_vault_month)
+        self.vault_poll_timer.start(60_000)
 
     # 切换语言时整体重建界面
     def build(self):
@@ -876,6 +890,7 @@ class MainWindow(QMainWindow):
         self.rev.changed.connect(self.sumt.reload)
         self.rev.synced.connect(self.sync_selected_revenue)
         self.rev.deleted.connect(self.delete_vault_revenue)
+        self.rev.refresh_requested.connect(self.refresh_vault_month)
         self.exp.changed.connect(self.sumt.reload)
         self.inc.changed.connect(self.sumt.reload)
         self.stmt.changed.connect(self.sumt.reload)
@@ -935,52 +950,189 @@ class MainWindow(QMainWindow):
             if not dlg.persist():
                 return
             self.statusBar().showMessage("信息库同步设置已保存", 4000)
-            self.sync_current_month()
+
+    def _vault_credentials(self):
+        base = self.db.get_setting("vault_api_url", "").strip()
+        token = (_secret.unprotect(self.db.get_setting("vault_nff_token", "")) or "").strip()
+        return base, token
 
     def sync_selected_revenue(self):
         day = iso(self.rev.date.date())
         row = self.db.get_revenue(day)
-        amount = sum(row[c] for c in CHANNELS) if row else 0
-        self._send_vault_day(day, amount)
+        if row:
+            base, token = self._vault_credentials()
+            if base and token:
+                channels = {c: int(row[c]) for c in CHANNELS}
+                self._vault_queue.put(("reconcile", base, token, day, channels))
 
-    def sync_current_month(self):
-        d = self.rev.date.date()
-        for row in self.db.revenues_in_month(d.year(), d.month()):
-            amount = sum(row[c] for c in CHANNELS)
-            self._send_vault_day(row["date"], amount)
-
-    def _send_vault_day(self, day, amount):
-        base = self.db.get_setting("vault_api_url", "").strip()
-        token = (_secret.unprotect(self.db.get_setting("vault_nff_token", "")) or "").strip()
+    def refresh_vault_month(self):
+        base, token = self._vault_credentials()
         if not base or not token:
+            QMessageBox.information(self, "信息库同步", "请先在 NFF ↔ 信息库同步设置中填写 API 地址和 Token。")
             return
-        self._vault_queue.put(("upsert", base, token, day, amount))
+        d = self.rev.date.date()
+        month = f"{d.year():04d}-{d.month():02d}"
+        local_rows = [dict(r) for r in self.db.revenues_in_month(d.year(), d.month())]
+        self.rev.btn_vault_refresh.setEnabled(False)
+        self.statusBar().showMessage(f"正在合并 {month} 的信息库营业额…")
+        self._vault_queue.put(("sync_month", base, token, month, local_rows))
+
+    def poll_vault_month(self):
+        base, token = self._vault_credentials()
+        if not base or not token or not self.rev.btn_vault_refresh.isEnabled() or self._vault_poll_inflight:
+            return
+        self._vault_poll_inflight = True
+        d = _date.today()
+        month = f"{d.year:04d}-{d.month:02d}"
+        local_rows = [dict(r) for r in self.db.revenues_in_month(d.year, d.month)]
+        self._vault_queue.put(("sync_month_auto", base, token, month, local_rows))
 
     def delete_vault_revenue(self, day):
-        base = self.db.get_setting("vault_api_url", "").strip()
-        token = (_secret.unprotect(self.db.get_setting("vault_nff_token", "")) or "").strip()
+        base, token = self._vault_credentials()
         if base and token:
-            self._vault_queue.put(("delete", base, token, day, 0))
+            self._vault_queue.put(("delete", base, token, day, None))
 
     def _vault_sync_worker(self):
         while True:
-            action, base, token, day, amount = self._vault_queue.get()
+            action, base, token, day, payload = self._vault_queue.get()
             try:
                 if action == "delete":
                     _vault_sync.delete_day(base, token, day)
-                else:
-                    _vault_sync.send_day(base, token, day, amount)
-                self.vault_sig.done.emit(day, True, "")
+                    self.vault_sig.done.emit(day, True, "")
+                elif action == "reconcile":
+                    result = _vault_sync.reconcile_day(base, token, day, payload, getpass.getuser())
+                    self.vault_sig.reconcile_done.emit(day, True, result, "")
+                elif action == "resolve":
+                    result = _vault_sync.resolve_conflicts(base, token, day, payload["resolutions"], payload["operator"])
+                    self.vault_sig.reconcile_done.emit(day, True, {"status": "resolved", "vault_updates": result.get("vault_updates", {}), "resolved": True, "deferred": result.get("deferred_channels", [])}, "")
+                elif action in ("sync_month", "sync_month_auto"):
+                    remote_rows = _vault_sync.read_month(base, token, day)
+                    remote_by_date = {r["date"]: r for r in remote_rows}
+                    local_by_date = {r["date"]: dict(r) for r in payload}
+                    imported = []
+                    pushed = 0
+                    conflicts = []
+                    legacy = []
+                    checked = 0
+                    for date_key, remote in remote_by_date.items():
+                        if date_key not in local_by_date:
+                            values = {c: int(remote.get(f"{c}_cents", 0)) for c in CHANNELS}
+                            if int(remote.get("amount_cents", 0)) > 0 and sum(values.values()) == 0:
+                                legacy.append(date_key)
+                                continue
+                            local_by_date[date_key] = {"date": date_key, **values}
+                            imported.append({"date": date_key, "channels": values})
+                    vault_updates = {}
+                    for date_key, local in local_by_date.items():
+                        result = _vault_sync.reconcile_day(base, token, date_key, {c: int(local.get(c, 0)) for c in CHANNELS}, getpass.getuser())
+                        checked += 1
+                        if date_key not in remote_by_date:
+                            pushed += 1
+                        updates = result.get("vault_updates") or {}
+                        if updates:
+                            vault_updates[date_key] = updates
+                        if result.get("conflicts"):
+                            conflicts.append({"date": date_key, "items": result["conflicts"]})
+                    self.vault_sig.month_done.emit(day, True, {
+                        "imported": imported, "pushed": pushed, "conflicts": conflicts,
+                        "vault_updates": vault_updates, "legacy": legacy, "checked": checked,
+                    }, "")
             except Exception as exc:  # noqa: BLE001
-                self.vault_sig.done.emit(day, False, str(exc))
+                if action in ("sync_month", "sync_month_auto"):
+                    self.vault_sig.month_done.emit(day, False, {"automatic": action == "sync_month_auto"}, str(exc))
+                elif action in ("reconcile", "resolve"):
+                    self.vault_sig.reconcile_done.emit(day, False, None, str(exc))
+                else:
+                    self.vault_sig.done.emit(day, False, str(exc))
             finally:
                 self._vault_queue.task_done()
+
+    def _apply_vault_values(self, day, values):
+        if not values:
+            return
+        row = self.db.get_revenue(day)
+        merged = {c: int(row[c]) if row else 0 for c in CHANNELS}
+        merged.update({c: int(v) for c, v in values.items() if c in CHANNELS})
+        self.db.save_revenue(day, merged, row["note"] if row else "Vault sync")
+        if iso(self.rev.date.date()) == day:
+            self.rev.on_date()
+        self.rev.reload()
+        self.sumt.reload()
+
+    def _ask_conflict_resolution(self, day, items):
+        base, token = self._vault_credentials()
+        resolutions = []
+        for item in items:
+            channel = item["channel"]
+            vault_cents = int(item["vault_cents"])
+            nff_cents = int(item["nff_cents"])
+            choice, ok = QInputDialog.getItem(
+                self, "营业额数据冲突",
+                f"日期：{day}\n渠道：{channel}\nVault：{fmt_eur(vault_cents)}\nNFF：{fmt_eur(nff_cents)}\n\n请选择最终采用的数据：",
+                ["Vault", "NFF", "暂不处理"], 0, False,
+            )
+            if not ok or choice == "暂不处理":
+                resolutions.append({"channel": channel, "vault_cents": vault_cents, "nff_cents": nff_cents, "source": "skip"})
+                continue
+            resolutions.append({"channel": channel, "vault_cents": vault_cents, "nff_cents": nff_cents,
+                                "source": "vault" if choice == "Vault" else "nff"})
+        if resolutions and base and token:
+            self._vault_queue.put(("resolve", base, token, day, {"resolutions": resolutions, "operator": getpass.getuser()}))
+        elif items:
+            self.statusBar().showMessage(f"{day} 尚有未处理的营业额冲突，下次同步时会再次提示。", 6000)
+
+    def on_vault_reconcile_done(self, day, ok, result, error):
+        if not ok:
+            self.statusBar().showMessage(f"信息库同步失败（{day}）：{error}", 8000)
+            return
+        if result.get("resolved"):
+            self._apply_vault_values(day, result.get("vault_updates", {}))
+            if result.get("deferred"):
+                self.statusBar().showMessage(f"{day} 的未处理冲突已记录，下次同步时继续提示。", 6000)
+            else:
+                self.statusBar().showMessage(f"{day} 的冲突已处理并记录审计。", 5000)
+            return
+        self._apply_vault_values(day, result.get("vault_updates", {}))
+        conflicts = result.get("conflicts", [])
+        if conflicts:
+            self._ask_conflict_resolution(day, conflicts)
+        else:
+            self.statusBar().showMessage(f"信息库同步完成：{day}", 3000)
 
     def on_vault_sync_done(self, day, ok, error):
         if ok:
             self.statusBar().showMessage(f"信息库已更新：{day}", 3000)
         else:
             self.statusBar().showMessage(f"信息库同步失败（{day}）：{error}", 8000)
+
+    def on_vault_month_sync_done(self, month, ok, result, error):
+        self.rev.btn_vault_refresh.setEnabled(True)
+        automatic = bool(result and result.get("automatic"))
+        if automatic:
+            self._vault_poll_inflight = False
+        if not ok:
+            if not automatic:
+                QMessageBox.warning(self, "信息库同步失败", error)
+            return
+        imported = result.get("imported", [])
+        for item in imported:
+            self.db.save_revenue(item["date"], item["channels"], "Vault import")
+        for date_key, updates in (result.get("vault_updates") or {}).items():
+            self._apply_vault_values(date_key, updates)
+        self.rev.reload()
+        self.rev.on_date()
+        conflicts = result.get("conflicts", [])
+        legacy = result.get("legacy", [])
+        legacy_text = ("\n旧版只有总额、没有渠道明细，未导入：" + ", ".join(legacy)) if legacy else ""
+        if not automatic:
+            QMessageBox.information(
+                self, "信息库同步完成",
+                f"月份：{month}\n检查日期：{result.get('checked', 0)}\n从 Vault 补入 NFF：{len(imported)} 天"
+                f"\nNFF 新增到 Vault：{result.get('pushed', 0)} 天\n待人工处理的渠道冲突：{sum(len(x['items']) for x in conflicts)}"
+                f"{legacy_text}",
+            )
+        for conflict in conflicts:
+            self._ask_conflict_resolution(conflict["date"], conflict["items"])
 
     def set_lang(self, code):
         self.db.set_setting("lang", code)

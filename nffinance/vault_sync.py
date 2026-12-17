@@ -1,34 +1,68 @@
-"""One-way NFF -> NoodleFun Vault daily revenue synchronization."""
+"""NFF <-> NoodleFun Vault daily revenue synchronization."""
 import json
-import urllib.error
 import urllib.request
 
+CHANNELS = ("cash", "card", "lieferando", "foodora", "wolt")
 
-def send_day(base_url: str, token: str, day: str, amount_cents: int) -> None:
-    if not base_url or not token:
-        return
-    url = base_url.rstrip("/") + "/api/integrations/nff/revenue"
-    payload = json.dumps({"date": day, "amount_cents": int(amount_cents)}).encode("utf-8")
-    req = urllib.request.Request(
-        url, data=payload, method="POST",
-        headers={"Content-Type": "application/json", "Accept": "application/json", "X-NFF-Token": token},
-    )
-    with urllib.request.urlopen(req, timeout=12) as response:
+
+def _request(url: str, token: str, method: str = "GET", payload=None):
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    headers = {"Accept": "application/json", "X-NFF-Token": token}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    with urllib.request.urlopen(req, timeout=20) as response:
         if response.status not in (200, 201):
             raise RuntimeError(f"Vault API HTTP {response.status}")
-        data = json.loads(response.read().decode("utf-8"))
-        if not data.get("ok"):
-            raise RuntimeError("Vault API did not confirm the update")
+        result = json.loads(response.read().decode("utf-8"))
+        if not result.get("ok", True):
+            raise RuntimeError("Vault API did not confirm the operation")
+        return result
+
+
+def send_day(base_url: str, token: str, day: str, channels: dict) -> None:
+    if not base_url or not token:
+        return
+    payload = {"date": day}
+    total = 0
+    for channel in CHANNELS:
+        value = int(channels.get(channel, 0))
+        if value < 0:
+            raise ValueError(f"{channel} cannot be negative")
+        payload[f"{channel}_cents"] = value
+        total += value
+    payload["amount_cents"] = total
+    _request(base_url.rstrip("/") + "/api/integrations/nff/revenue", token, "POST", payload)
+
+
+def read_month(base_url: str, token: str, month: str) -> list:
+    if not base_url or not token:
+        return []
+    result = _request(base_url.rstrip("/") + "/api/integrations/nff/revenue?month=" + month, token)
+    return result.get("days", [])
+
+
+def reconcile_day(base_url: str, token: str, day: str, channels: dict, operator: str = "NFF") -> dict:
+    if not base_url or not token:
+        return {"status": "disabled", "vault_updates": {}, "conflicts": []}
+    payload = {"date": day, "operator": operator}
+    total = 0
+    for channel in CHANNELS:
+        value = int(channels.get(channel, 0))
+        if value < 0:
+            raise ValueError(f"{channel} cannot be negative")
+        payload[f"{channel}_cents"] = value
+        total += value
+    payload["amount_cents"] = total
+    return _request(base_url.rstrip("/") + "/api/integrations/nff/revenue/reconcile", token, "POST", payload)
+
+
+def resolve_conflicts(base_url: str, token: str, day: str, resolutions: list, operator: str) -> dict:
+    payload = {"date": day, "resolutions": resolutions, "operator": operator}
+    return _request(base_url.rstrip("/") + "/api/integrations/nff/revenue/resolve", token, "POST", payload)
 
 
 def delete_day(base_url: str, token: str, day: str) -> None:
     if not base_url or not token:
         return
-    url = base_url.rstrip("/") + "/api/integrations/nff/revenue/" + day
-    req = urllib.request.Request(
-        url, method="DELETE",
-        headers={"Accept": "application/json", "X-NFF-Token": token},
-    )
-    with urllib.request.urlopen(req, timeout=12) as response:
-        if response.status not in (200, 204):
-            raise RuntimeError(f"Vault API HTTP {response.status}")
+    _request(base_url.rstrip("/") + "/api/integrations/nff/revenue/" + day, token, "DELETE")
