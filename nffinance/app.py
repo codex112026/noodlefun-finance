@@ -1111,6 +1111,9 @@ class MainWindow(QMainWindow):
         if automatic:
             self._vault_poll_inflight = False
         if not ok:
+            # Keep automatic polling quiet, but expose the same diagnostic in
+            # the status bar; manual sync also gets the full error dialog.
+            self.statusBar().showMessage(f"信息库自动同步失败（{month}）：{error}", 15000)
             if not automatic:
                 QMessageBox.warning(self, "信息库同步失败", error)
             return

@@ -56,3 +56,27 @@ def test_reconcile_day_rejects_negative_amounts_before_network_call():
         else:
             raise AssertionError("negative channel amount should be rejected")
         urlopen.assert_not_called()
+
+
+def test_http_error_includes_server_diagnostic_without_token():
+    from urllib.error import HTTPError
+    from io import BytesIO
+
+    error_body = json.dumps({"ok": False, "code": "INSUFFICIENT_SCOPE", "message": "Missing nff.revenue.read"}).encode()
+    http_error = HTTPError(
+        "https://vault.example/api/integrations/nff/revenue?month=2026-12",
+        403, "Forbidden", {}, BytesIO(error_body),
+    )
+    with patch("urllib.request.urlopen", side_effect=http_error):
+        try:
+            vault_sync.read_month("https://vault.example", "do-not-display-this-token", "2026-12")
+        except RuntimeError as exc:
+            message = str(exc)
+        else:
+            raise AssertionError("HTTP 403 should raise a diagnostic error")
+
+    assert "GET /api/integrations/nff/revenue" in message
+    assert "HTTP 403 Forbidden" in message
+    assert "INSUFFICIENT_SCOPE" in message
+    assert "nff.revenue.read" in message
+    assert "do-not-display-this-token" not in message
