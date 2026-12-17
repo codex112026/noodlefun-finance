@@ -2,6 +2,7 @@ import calendar
 import os
 import sys
 import threading
+import queue
 from datetime import date as _date
 
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -15,6 +16,8 @@ from PySide6.QtWidgets import (
 )
 
 from . import payroll as P
+from . import vault_sync as _vault_sync
+from . import secret as _secret
 from . import report, updater
 from .bank_ui import BankImportDialog
 from .mail_ui import MailDialog
@@ -46,6 +49,8 @@ from .widgets import (
 # ---------------------------------------------------------------- 营业额
 class RevenueTab(QWidget):
     changed = Signal()
+    synced = Signal()
+    deleted = Signal(str)
 
     def __init__(self, db, tr):
         super().__init__()
@@ -171,11 +176,13 @@ class RevenueTab(QWidget):
                 self.reload()
                 return
             self.db.delete_revenue(key)
+            self.deleted.emit(key)
         self.db.save_revenue(new, cents, note)
         self.date.setDate(QDate.fromString(new, "yyyy-MM-dd"))
         self.on_date()
         self.reload()
         self.changed.emit()
+        self.synced.emit()
         self.window().statusBar().showMessage(self.tr("saved"), 3000)
 
     def ask_save(self):
@@ -192,11 +199,14 @@ class RevenueTab(QWidget):
         self.db.save_revenue(iso(self.date.date()), {c: e.cents() for c, e in self.edits.items()}, self.note.text())
         self.reload()
         self.changed.emit()
+        self.synced.emit()
         self.window().statusBar().showMessage(self.tr("saved"), 3000)
 
     def delete(self):
         if QMessageBox.question(self, self.tr("delete"), self.tr("confirm_delete")) == QMessageBox.Yes:
-            self.db.delete_revenue(iso(self.date.date()))
+            deleted_day = iso(self.date.date())
+            self.db.delete_revenue(deleted_day)
+            self.deleted.emit(deleted_day)
             self.on_date()
             self.reload()
             self.changed.emit()
@@ -722,6 +732,53 @@ class SummaryTab(QWidget):
 
 
 # ---------------------------------------------------------------- 更新
+class VaultSyncSignals(QObject):
+    done = Signal(str, bool, str)
+
+
+class VaultSyncSettingsDialog(QDialog):
+    def __init__(self, db, parent=None):
+        super().__init__(parent)
+        self.db = db
+        self.setWindowTitle("NFF ↔ 信息库同步设置")
+        self.resize(520, 180)
+        self.url = QLineEdit(db.get_setting("vault_api_url", "https://vault-api.noodlefun.at"))
+        saved_token = _secret.unprotect(db.get_setting("vault_nff_token", "")) or ""
+        self.token = QLineEdit(saved_token)
+        self.token.setEchoMode(QLineEdit.Password)
+        self.token.setPlaceholderText("Vault API Token（在 API 接入管理中生成）")
+        form = QFormLayout()
+        form.addRow("Vault API 地址", self.url)
+        form.addRow("同步密钥", self.token)
+        self.hint = QLabel("请在 Vault 后台「API 接入管理」为 NFF 创建 Token，并授予每日营业额写入权限；如需同步删除，还需授予删除权限。Token 只显示一次，可随时在 Vault 后台撤销。")
+        self.hint.setWordWrap(True)
+        save = QPushButton("保存")
+        cancel = QPushButton("取消")
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        buttons.addWidget(save)
+        buttons.addWidget(cancel)
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(self.hint)
+        layout.addLayout(buttons)
+        save.clicked.connect(self.accept)
+        cancel.clicked.connect(self.reject)
+
+    def persist(self):
+        self.db.set_setting("vault_api_url", self.url.text().strip().rstrip("/"))
+        token = self.token.text().strip()
+        if token:
+            protected = _secret.protect(token)
+            if not protected:
+                QMessageBox.warning(self, "同步设置", "无法使用 Windows DPAPI 安全保存同步密钥。请在 Windows 环境中配置。")
+                return False
+            self.db.set_setting("vault_nff_token", protected)
+        else:
+            self.db.set_setting("vault_nff_token", "")
+        return True
+
+
 class UpdateSignals(QObject):
     found = Signal(object)    # info dict 或 None
     failed = Signal(str)
@@ -778,9 +835,14 @@ class MainWindow(QMainWindow):
         self.sig.found.connect(self.on_update_result)
         self.sig.failed.connect(self.on_update_error)
         self._manual = False
+        self.vault_sig = VaultSyncSignals()
+        self.vault_sig.done.connect(self.on_vault_sync_done)
+        self._vault_queue = queue.Queue()
+        threading.Thread(target=self._vault_sync_worker, daemon=True).start()
         self.setWindowIcon(QIcon(str(resource_path("assets/icon.ico"))))
         self.resize(1000, 700)
         self.build()
+        QTimer.singleShot(0, self.sync_current_month)
 
     # 切换语言时整体重建界面
     def build(self):
@@ -812,6 +874,8 @@ class MainWindow(QMainWindow):
         tabs.currentChanged.connect(lambda _i: (self.sumt.reload(), self.year.reload(), self.exp.refresh_categories(),
                                                 self.profit.reload(), self.funds.refresh()))
         self.rev.changed.connect(self.sumt.reload)
+        self.rev.synced.connect(self.sync_selected_revenue)
+        self.rev.deleted.connect(self.delete_vault_revenue)
         self.exp.changed.connect(self.sumt.reload)
         self.inc.changed.connect(self.sumt.reload)
         self.stmt.changed.connect(self.sumt.reload)
@@ -851,6 +915,7 @@ class MainWindow(QMainWindow):
         m.addAction(sa)
         m.addAction(QAction(t("bank_menu"), self, triggered=self.open_bank))
         m.addAction(QAction(t("mail_menu"), self, triggered=lambda: self.open_mail()))
+        m.addAction(QAction("NFF ↔ 信息库同步设置", self, triggered=self.configure_vault_sync))
         m.addAction(QAction(t("change_data_dir"), self, triggered=self.change_data_dir))
         m.addSeparator()
         m.addAction(QAction(t("quit"), self, triggered=self.close))
@@ -863,6 +928,59 @@ class MainWindow(QMainWindow):
         hm.addAction(QAction(t("check_update"), self, triggered=lambda: self.check_update(manual=True)))
         hm.addAction(QAction(t("about"), self, triggered=lambda: QMessageBox.information(
             self, t("about"), t("about_text", v=__version__, p=str(self.db.path)))))
+
+    def configure_vault_sync(self):
+        dlg = VaultSyncSettingsDialog(self.db, self)
+        if dlg.exec() == QDialog.Accepted:
+            if not dlg.persist():
+                return
+            self.statusBar().showMessage("信息库同步设置已保存", 4000)
+            self.sync_current_month()
+
+    def sync_selected_revenue(self):
+        day = iso(self.rev.date.date())
+        row = self.db.get_revenue(day)
+        amount = sum(row[c] for c in CHANNELS) if row else 0
+        self._send_vault_day(day, amount)
+
+    def sync_current_month(self):
+        d = self.rev.date.date()
+        for row in self.db.revenues_in_month(d.year(), d.month()):
+            amount = sum(row[c] for c in CHANNELS)
+            self._send_vault_day(row["date"], amount)
+
+    def _send_vault_day(self, day, amount):
+        base = self.db.get_setting("vault_api_url", "").strip()
+        token = (_secret.unprotect(self.db.get_setting("vault_nff_token", "")) or "").strip()
+        if not base or not token:
+            return
+        self._vault_queue.put(("upsert", base, token, day, amount))
+
+    def delete_vault_revenue(self, day):
+        base = self.db.get_setting("vault_api_url", "").strip()
+        token = (_secret.unprotect(self.db.get_setting("vault_nff_token", "")) or "").strip()
+        if base and token:
+            self._vault_queue.put(("delete", base, token, day, 0))
+
+    def _vault_sync_worker(self):
+        while True:
+            action, base, token, day, amount = self._vault_queue.get()
+            try:
+                if action == "delete":
+                    _vault_sync.delete_day(base, token, day)
+                else:
+                    _vault_sync.send_day(base, token, day, amount)
+                self.vault_sig.done.emit(day, True, "")
+            except Exception as exc:  # noqa: BLE001
+                self.vault_sig.done.emit(day, False, str(exc))
+            finally:
+                self._vault_queue.task_done()
+
+    def on_vault_sync_done(self, day, ok, error):
+        if ok:
+            self.statusBar().showMessage(f"信息库已更新：{day}", 3000)
+        else:
+            self.statusBar().showMessage(f"信息库同步失败（{day}）：{error}", 8000)
 
     def set_lang(self, code):
         self.db.set_setting("lang", code)
