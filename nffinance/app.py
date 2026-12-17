@@ -1136,6 +1136,13 @@ class MainWindow(QMainWindow):
             )
         for conflict in conflicts:
             self._ask_conflict_resolution(conflict["date"], conflict["items"])
+        # The manual sync handler previously left the persistent "正在合并…" status
+        # message visible even after the worker had emitted month_done successfully.
+        # Restore a finite completion message after all UI-side imports/updates finish.
+        if not automatic:
+            self.statusBar().showMessage(
+                f"信息库同步完成：{month}（检查 {result.get('checked', 0)} 天）", 5000
+            )
 
     def set_lang(self, code):
         self.db.set_setting("lang", code)
