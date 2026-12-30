@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 
 from . import payroll as P
 from . import vault_sync as _vault_sync
+from . import conflict_batch
 from . import secret as _secret
 from . import report, updater
 from .bank_ui import BankImportDialog
@@ -741,6 +742,7 @@ class VaultSyncSignals(QObject):
     done = Signal(str, bool, str)
     reconcile_done = Signal(str, bool, object, str)
     month_done = Signal(str, bool, object, str)
+    batch_done = Signal(object, object, str)
 
 
 class VaultSyncSettingsDialog(QDialog):
@@ -846,6 +848,8 @@ class MainWindow(QMainWindow):
         self.vault_sig.done.connect(self.on_vault_sync_done)
         self.vault_sig.reconcile_done.connect(self.on_vault_reconcile_done)
         self.vault_sig.month_done.connect(self.on_vault_month_sync_done)
+        self.vault_sig.batch_done.connect(self._conflict_batch_done)
+        self._conflict_busy = False
         self._vault_queue = queue.Queue()
         self._vault_poll_inflight = False
         threading.Thread(target=self._vault_sync_worker, daemon=True).start()
@@ -966,6 +970,8 @@ class MainWindow(QMainWindow):
                 self._vault_queue.put(("reconcile", base, token, day, channels))
 
     def refresh_vault_month(self):
+        if self._conflict_busy or self._vault_poll_inflight:
+            return
         base, token = self._vault_credentials()
         if not base or not token:
             QMessageBox.information(self, "信息库同步", "请先在 NFF ↔ 信息库同步设置中填写 API 地址和 Token。")
@@ -979,7 +985,7 @@ class MainWindow(QMainWindow):
 
     def poll_vault_month(self):
         base, token = self._vault_credentials()
-        if not base or not token or not self.rev.btn_vault_refresh.isEnabled() or self._vault_poll_inflight:
+        if not base or not token or not self.rev.btn_vault_refresh.isEnabled() or self._vault_poll_inflight or self._conflict_busy:
             return
         self._vault_poll_inflight = True
         d = _date.today()
@@ -1002,6 +1008,11 @@ class MainWindow(QMainWindow):
                 elif action == "reconcile":
                     result = _vault_sync.reconcile_day(base, token, day, payload, getpass.getuser())
                     self.vault_sig.reconcile_done.emit(day, True, result, "")
+                elif action == "resolve_batch":
+                    completed, failed, error = conflict_batch.submit(
+                        payload, lambda d, items: _vault_sync.resolve_conflicts(base, token, d, items, getpass.getuser()),
+                        lambda d, result: self.vault_sig.reconcile_done.emit(d, True, {"resolved": True, "vault_updates": result.get("vault_updates", {}), "deferred": result.get("deferred_channels", [])}, ""))
+                    self.vault_sig.batch_done.emit(completed, failed, error)
                 elif action == "resolve":
                     result = _vault_sync.resolve_conflicts(base, token, day, payload["resolutions"], payload["operator"])
                     self.vault_sig.reconcile_done.emit(day, True, {"status": "resolved", "vault_updates": result.get("vault_updates", {}), "resolved": True, "deferred": result.get("deferred_channels", [])}, "")
@@ -1035,7 +1046,7 @@ class MainWindow(QMainWindow):
                             conflicts.append({"date": date_key, "items": result["conflicts"]})
                     self.vault_sig.month_done.emit(day, True, {
                         "imported": imported, "pushed": pushed, "conflicts": conflicts,
-                        "vault_updates": vault_updates, "legacy": legacy, "checked": checked,
+                        "vault_updates": vault_updates, "legacy": legacy, "checked": checked, "automatic": action == "sync_month_auto",
                     }, "")
             except Exception as exc:  # noqa: BLE001
                 if action in ("sync_month", "sync_month_auto"):
@@ -1059,27 +1070,79 @@ class MainWindow(QMainWindow):
         self.rev.reload()
         self.sumt.reload()
 
-    def _ask_conflict_resolution(self, day, items):
-        base, token = self._vault_credentials()
-        resolutions = []
-        for item in items:
-            channel = item["channel"]
-            vault_cents = int(item["vault_cents"])
-            nff_cents = int(item["nff_cents"])
-            choice, ok = QInputDialog.getItem(
-                self, "营业额数据冲突",
-                f"日期：{day}\n渠道：{channel}\nVault：{fmt_eur(vault_cents)}\nNFF：{fmt_eur(nff_cents)}\n\n请选择最终采用的数据：",
-                ["Vault", "NFF", "暂不处理"], 0, False,
-            )
-            if not ok or choice == "暂不处理":
-                resolutions.append({"channel": channel, "vault_cents": vault_cents, "nff_cents": nff_cents, "source": "skip"})
-                continue
-            resolutions.append({"channel": channel, "vault_cents": vault_cents, "nff_cents": nff_cents,
-                                "source": "vault" if choice == "Vault" else "nff"})
-        if resolutions and base and token:
-            self._vault_queue.put(("resolve", base, token, day, {"resolutions": resolutions, "operator": getpass.getuser()}))
-        elif items:
-            self.statusBar().showMessage(f"{day} 尚有未处理的营业额冲突，下次同步时会再次提示。", 6000)
+    def _ask_conflict_resolution(self, groups):
+        if not groups:
+            return
+        if self._conflict_busy:
+            return
+        self._conflict_busy = True
+        self.rev.btn_vault_refresh.setEnabled(False)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("营业额数据冲突")
+        dlg.resize(850, 480)
+        layout = QVBoxLayout(dlg)
+        layout.addWidget(QLabel("请选择每项金额的数据来源；暂不处理将保留双方数据。"))
+        rows = [(g["date"], item) for g in groups for item in g["items"]]
+        table = QTableWidget(len(rows), 5, dlg)
+        table.setHorizontalHeaderLabels(["日期", "渠道", "NFF", "Vault", "数据来源"])
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        combos = []
+        for i, (day, item) in enumerate(rows):
+            for j, value in enumerate((day, self.tr(item["channel"]), fmt_eur(int(item["nff_cents"])), fmt_eur(int(item["vault_cents"])))):
+                table.setItem(i, j, QTableWidgetItem(str(value)))
+            combo = QComboBox(table)
+            for label, value in (("请选择", ""), ("NFF", "nff"), ("Vault", "vault"), ("暂不处理", "skip")):
+                combo.addItem(label, value)
+            table.setCellWidget(i, 4, combo)
+            combos.append(combo)
+        layout.addWidget(table)
+        progress = QLabel()
+        layout.addWidget(progress)
+        buttons = QHBoxLayout()
+        cancel = QPushButton("取消")
+        confirm = QPushButton("统一确认提交")
+        buttons.addStretch()
+        buttons.addWidget(cancel)
+        buttons.addWidget(confirm)
+        layout.addLayout(buttons)
+        def update():
+            count = sum(bool(c.currentData()) for c in combos)
+            progress.setText(f"已选择 {count}/{len(combos)} 项" + ("；请完成全部选择" if count != len(combos) else ""))
+            confirm.setEnabled(count == len(combos))
+        for combo in combos:
+            combo.currentIndexChanged.connect(update)
+        update()
+        cancel.clicked.connect(dlg.reject)
+        confirm.clicked.connect(dlg.accept)
+        if dlg.exec() != QDialog.Accepted:
+            self._conflict_batch_done([], None, "已取消，未提交冲突选择")
+            return
+        try:
+            batch = conflict_batch.prepare(groups, [c.currentData() for c in combos])
+            base, token = self._vault_credentials()
+            if not base or not token:
+                raise ValueError("同步配置缺失")
+            for day, items in batch.items():
+                row = self.db.get_revenue(day)
+                if row is None or any(int(row[i["channel"]]) != int(i["nff_cents"]) for i in items):
+                    raise ValueError(f"{day} 本地金额已变化，请重新同步")
+        except Exception as exc:
+            self._conflict_batch_done([], "未提交", str(exc))
+            return
+        self.centralWidget().setEnabled(False)
+        self.menuBar().setEnabled(False)
+        self.statusBar().showMessage("正在提交冲突选择…")
+        self._vault_queue.put(("resolve_batch", base, token, "", batch))
+
+    def _conflict_batch_done(self, completed, failed, error):
+        self.centralWidget().setEnabled(True)
+        self.menuBar().setEnabled(True)
+        self.rev.btn_vault_refresh.setEnabled(True)
+        if failed:
+            QMessageBox.warning(self, "冲突提交未全部完成", f"已确认日期：{', '.join(completed) or '无'}\n停止于：{failed}\n{error}\n失败日期可能已在服务器写入；后续日期未提交。请重新同步核对，不要直接重试旧选择。")
+        self._conflict_busy = False
+        self.statusBar().showMessage(error or f"冲突提交完成：{len(completed)} 天", 8000)
 
     def on_vault_reconcile_done(self, day, ok, result, error):
         if not ok:
@@ -1095,7 +1158,7 @@ class MainWindow(QMainWindow):
         self._apply_vault_values(day, result.get("vault_updates", {}))
         conflicts = result.get("conflicts", [])
         if conflicts:
-            self._ask_conflict_resolution(day, conflicts)
+            self._ask_conflict_resolution([{"date": day, "items": conflicts}])
         else:
             self.statusBar().showMessage(f"信息库同步完成：{day}", 3000)
 
@@ -1106,7 +1169,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"信息库同步失败（{day}）：{error}", 8000)
 
     def on_vault_month_sync_done(self, month, ok, result, error):
-        self.rev.btn_vault_refresh.setEnabled(True)
+        self.rev.btn_vault_refresh.setEnabled(not self._conflict_busy)
         automatic = bool(result and result.get("automatic"))
         if automatic:
             self._vault_poll_inflight = False
@@ -1134,8 +1197,9 @@ class MainWindow(QMainWindow):
                 f"\nNFF 新增到 Vault：{result.get('pushed', 0)} 天\n待人工处理的渠道冲突：{sum(len(x['items']) for x in conflicts)}"
                 f"{legacy_text}",
             )
-        for conflict in conflicts:
-            self._ask_conflict_resolution(conflict["date"], conflict["items"])
+        if conflicts:
+            self._ask_conflict_resolution(conflicts)
+            return
         # The manual sync handler previously left the persistent "正在合并…" status
         # message visible even after the worker had emitted month_done successfully.
         # Restore a finite completion message after all UI-side imports/updates finish.
